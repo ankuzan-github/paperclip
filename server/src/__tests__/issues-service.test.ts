@@ -47,6 +47,7 @@ import {
   ISSUE_LIST_MAX_LIMIT,
   issueService,
   readIssueCommentRunLogText,
+  runWorkspaceIsFinalized,
 } from "../services/issues.ts";
 import { getRunLogStore } from "../services/run-log-store.js";
 import * as nativeRunLogRecovery from "../services/native-runtime/native-run-log-recovery.js";
@@ -4740,6 +4741,60 @@ const dependencyTestDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_ISSU
     await db.update(executionWorkspaces)
       .set({ metadata: { remoteWorkspace: { kind: "sandbox" } } })
       .where(eq(executionWorkspaces.id, executionWorkspaceId));
+    await expect(svc.getDependencyReadiness(dependentId)).resolves.toMatchObject({
+      isDependencyReady: false,
+      pendingFinalizeBlockerIssueIds: [blockerId],
+    });
+  });
+
+  it("releases dependents when another path settled the blocker's legacy run as succeeded without finalizing", async () => {
+    const {
+      companyId,
+      executionWorkspaceId,
+      blockerId,
+      dependentId,
+      assigneeAgentId,
+    } = await seedSharedWorkspaceDependency();
+    // A run adopted after a hot restart: it prepared the workspace, the new
+    // server never held its finalize step, and the silence watchdog folded it.
+    const adoptedRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: adoptedRunId,
+      companyId,
+      agentId: assigneeAgentId,
+      status: "running",
+      contextSnapshot: { issueId: blockerId },
+    });
+    await db.insert(workspaceOperations).values([
+      {
+        companyId, executionWorkspaceId, issueId: blockerId, heartbeatRunId: adoptedRunId,
+        phase: "worktree_prepare", status: "succeeded", startedAt: new Date("2026-05-23T22:00:00.000Z"),
+      },
+      {
+        companyId, executionWorkspaceId, issueId: blockerId, heartbeatRunId: adoptedRunId,
+        phase: "workspace_provision", status: "succeeded", startedAt: new Date("2026-05-23T22:00:05.000Z"),
+      },
+    ]);
+
+    // A live run writes its finalize before it ends: the barrier holds.
+    await expect(svc.getDependencyReadiness(dependentId)).resolves.toMatchObject({
+      isDependencyReady: false,
+      pendingFinalizeBlockerIssueIds: [blockerId],
+    });
+    await expect(runWorkspaceIsFinalized(db, companyId, executionWorkspaceId, adoptedRunId)).resolves.toBe(false);
+
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
+      .where(eq(heartbeatRuns.id, adoptedRunId));
+    await expect(svc.getDependencyReadiness(dependentId)).resolves.toMatchObject({
+      isDependencyReady: true,
+      pendingFinalizeBlockerIssueIds: [],
+      unresolvedBlockerIssueIds: [],
+    });
+    await expect(runWorkspaceIsFinalized(db, companyId, executionWorkspaceId, adoptedRunId)).resolves.toBe(true);
+
+    // A native run's finalize may still come from export recovery: keep waiting.
+    await db.update(heartbeatRuns).set({ runtimeMode: "native" })
+      .where(eq(heartbeatRuns.id, adoptedRunId));
     await expect(svc.getDependencyReadiness(dependentId)).resolves.toMatchObject({
       isDependencyReady: false,
       pendingFinalizeBlockerIssueIds: [blockerId],
