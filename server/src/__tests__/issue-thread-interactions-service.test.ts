@@ -4277,6 +4277,18 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       },
     );
 
+    it.each(["succeeded", "failed"])("does not keep preparing after a %s source run that never finalized", async (status) => {
+      // A run adopted after a hot restart can be settled by another path without
+      // reaching workspace_finalize; nothing will write one for it later.
+      const { companyId, executionWorkspaceId, issueId, sourceRunId } =
+        await seedAcceptGateFixture({ sourceRunStatus: status });
+      await db.insert(workspaceOperations).values({
+        companyId, executionWorkspaceId, heartbeatRunId: sourceRunId,
+        phase: "worktree_prepare", status: "succeeded",
+      });
+      expect((await interactionsSvc.listForIssue(issueId))[0].acceptanceBlocker).toBeUndefined();
+    });
+
     it.each(["failed", "skipped", "stale"])("does not keep preparing after a %s finalize", async (outcome) => {
       const { companyId, executionWorkspaceId, issueId, sourceRunId } =
         await seedAcceptGateFixture({ sourceRunStatus: "failed" });
@@ -4370,7 +4382,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
 
     it("refuses request_confirmation accept until the source run records a successful workspace_finalize", async () => {
       const { companyId, executionWorkspaceId, issueId, goalId, interactionId, sourceRunId } =
-        await seedAcceptGateFixture();
+        await seedAcceptGateFixture({ sourceRunStatus: "running" });
 
       await db.insert(workspaceOperations).values({
         companyId,
@@ -4592,7 +4604,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
 
     it("refuses request_checkbox_confirmation accept until the source run records a successful workspace_finalize", async () => {
       const { companyId, executionWorkspaceId, issueId, goalId, interactionId, sourceRunId } =
-        await seedAcceptGateFixture({ kind: "request_checkbox_confirmation" });
+        await seedAcceptGateFixture({ kind: "request_checkbox_confirmation", sourceRunStatus: "running" });
 
       await db.insert(workspaceOperations).values({
         companyId,

@@ -2607,17 +2607,34 @@ function pendingFinalizeBlockerCondition(companyId: string, issueId: SQL, worksp
         )
       )
       -- Fork (Cards): nothing can finalize a local workspace whose run already
-      -- ended without success (process lost on a service restart, failed
-      -- finalize) while no run of the blocker is queued or live. Holding dependents on it waits forever
-      -- (LEA-1890, LEA-1895 held LEA-1861); a remote workspace keeps the barrier
-      -- for its copyback.
+      -- ended (or no longer exists) while no run of the blocker is queued or
+      -- live: the run writes workspace_finalize while it is still running, so
+      -- an ended run never adds one later. Holding dependents on it waits
+      -- forever. Covers a run that ended without success (process lost on a
+      -- service restart, failed finalize; LEA-1890, LEA-1895 held LEA-1861) and
+      -- a legacy run that another path settled as succeeded without ever
+      -- finalizing this workspace (a run adopted after a hot restart, folded by
+      -- the silence watchdog; LEA-2215 held LEA-2208). A succeeded run that did
+      -- finalize and then touched the workspace again keeps the barrier: its
+      -- later operation is not covered. A native run's finalize can still be written
+      -- by export recovery after it succeeded, and a remote workspace keeps the
+      -- barrier for its copyback.
       and not (
         latest_blocker_operation.heartbeat_run_id is not null
         and latest_blocker_operation.phase not like 'remote\\_%'
-        and exists (
-          select 1 from heartbeat_runs ended_run
-          where ended_run.id = latest_blocker_operation.heartbeat_run_id
-            and ended_run.status in ('interrupted', 'failed', 'cancelled', 'timed_out')
+        and not exists (
+          select 1 from heartbeat_runs owning_run
+          where owning_run.id = latest_blocker_operation.heartbeat_run_id
+            and (owning_run.status not in ('succeeded', 'interrupted', 'failed', 'cancelled', 'timed_out')
+              or (owning_run.status = 'succeeded'
+                and (owning_run.runtime_mode <> 'legacy'
+                  or exists (
+                    select 1 from workspace_operations run_finalize
+                    where run_finalize.company_id = ${companyId}::uuid
+                      and run_finalize.execution_workspace_id = ${workspaceId}
+                      and run_finalize.heartbeat_run_id = owning_run.id
+                      and run_finalize.phase = 'workspace_finalize'
+                  ))))
         )
         and exists (
           select 1 from execution_workspaces local_workspace
@@ -2693,8 +2710,11 @@ export async function heartbeatRunIsTerminalOrMissing(
  * Semantics:
  * - No operations recorded → settled. The run never touched the workspace state
  *   the gates protect.
- * - Earlier phases recorded but no `workspace_finalize` yet → NOT settled. The
- *   sync-back hasn't been attempted; the gate should wait for it.
+ * - Earlier phases recorded but no `workspace_finalize` yet → NOT settled while
+ *   the run is alive: the sync-back hasn't been attempted; the gate should wait
+ *   for it. A run that ended (or no longer exists) without one is settled: the
+ *   run writes its finalize while still running, so none will follow — for
+ *   example a run adopted after a hot restart and settled by another path.
  * - Latest `workspace_finalize` reached a terminal status (`succeeded`, `failed`,
  *   or `skipped`) → settled. A finalize that ran and finished is done even if it
  *   failed: it will not retry within this run, so continuing to block would wedge
@@ -2736,7 +2756,8 @@ export async function runWorkspaceIsFinalized(
   }
 
   // The run touched the workspace but hasn't reached the sync-back phase yet.
-  if (!latestFinalize) return false;
+  // Only a live run can still reach it.
+  if (!latestFinalize) return heartbeatRunIsTerminalOrMissing(dbOrTx, runId);
 
   // A finalize that reached any terminal status is settled — including `failed`
   // and `skipped`. It will not retry within this run, so gates must stop waiting.

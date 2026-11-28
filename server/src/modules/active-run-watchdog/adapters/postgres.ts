@@ -357,6 +357,10 @@ export function createPostgresWatchdogAdapter(db: Db): WatchdogRunReader & Watch
       await notifyUnsafeWorkspaceExportRecovery(tx, { companyId, issueId: input.sourceIssue.id });
       await notifyNativeStatusReassessment(tx, { companyId, issueId: input.sourceIssue.id });
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
+      // This fold ends the run without workspace_finalize, which is where a
+      // normal run re-checks the issues its done source blocks. Without this
+      // hint they wait for the next reconstruction pass of the dependency wake.
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.resolvedDependencies, JSON.stringify({ companyId }));
       const [updatedRun] = await tx
         .update(heartbeatRuns)
         .set({
