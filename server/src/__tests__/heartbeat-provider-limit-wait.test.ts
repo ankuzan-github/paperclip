@@ -115,7 +115,7 @@ describePostgres("heartbeat provider usage limit wait", () => {
     expect(issue.status).not.toBe("blocked");
     // The persisted projection names the wait and its reset.
     expect((await executionProjectionsForRuns(db, f.companyId, [retry!.id])).get(retry!.id)).toMatchObject({
-      label: "Waiting for usage limit reset", phase: "retry_scheduled",
+      label: "Waiting for provider usage", phase: "retry_scheduled",
       nextAction: expect.stringContaining(retry!.scheduledRetryAt!.toISOString()),
     });
 

@@ -1,5 +1,6 @@
-import { and, eq, inArray, isNotNull, or } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { readRunCancellation } from "./run-cancellation.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { executionStartedEventPredicate, isUnclaimedControlPlaneCancellationCandidate, noRetainedExecutionPredicate,
@@ -34,7 +35,17 @@ const staleDispatchErrorCodes = Object.entries(staleDispatchReconciliationExempt
 export function neverStartedDispatchCancellationPredicate() {
   return and(
     eq(heartbeatRuns.runtimeMode, "legacy"), eq(heartbeatRuns.status, "cancelled"),
-    or(inArray(heartbeatRuns.errorCode, staleDispatchErrorCodes), unclaimedControlPlaneCancellationPredicate()),
+    or(inArray(heartbeatRuns.errorCode, staleDispatchErrorCodes), unclaimedControlPlaneCancellationPredicate(), and(
+      // Fork (Cards): an expected Stop of a run that never produced output or
+      // usage is also an unstarted dispatch, whoever requested it.
+      eq(heartbeatRuns.errorCode, "cancelled"),
+      sql`${heartbeatRuns.resultJson}->'cancellation'->'expected' = 'true'::jsonb`,
+      sql`(${heartbeatRuns.usageJson} is null or ${heartbeatRuns.usageJson} = '{}'::jsonb)`,
+      sql`coalesce(${heartbeatRuns.stdoutExcerpt}, '') = '' and coalesce(${heartbeatRuns.stderrExcerpt}, '') = ''`,
+      sql`${heartbeatRuns.lastOutputAt} is null and ${heartbeatRuns.lastOutputSeq} = 0 and coalesce(${heartbeatRuns.lastOutputBytes}, 0) = 0`,
+      sql`${heartbeatRuns.logStore} is null and ${heartbeatRuns.logRef} is null
+        and ${heartbeatRuns.logSha256} is null and coalesce(${heartbeatRuns.logBytes}, 0) = 0`,
+    )),
     isNotNull(heartbeatRuns.finishedAt),
     noRetainedExecutionPredicate(),
   );
@@ -79,7 +90,8 @@ export function isPreDispatchReviewWait(
  * checked against the same evidence that gates explicit user admission. */
 export async function isPreDispatchReviewWaitVerified(db: Db, run: Run): Promise<boolean> {
   if (run.runtimeMode === "legacy" && run.status === "cancelled" && run.finishedAt !== null &&
-      (staleDispatchErrorCodes.some(errorCode => errorCode === run.errorCode) || isUnclaimedControlPlaneCancellationCandidate(run)) &&
+      (staleDispatchErrorCodes.some(errorCode => errorCode === run.errorCode) || isUnclaimedControlPlaneCancellationCandidate(run) ||
+        run.errorCode === "cancelled" && readRunCancellation(run.resultJson)?.expected === true) &&
       [run.startedAt, run.runtimeModeResolvedAt, run.processPid, run.processGroupId, run.processStartedAt,
         run.nativeIssueId, run.nativeSessionId, run.sessionIdAfter, run.controllerBootId,
         run.controllerLeaseExpiresAt, run.executionStage].every(value => value === null) &&
