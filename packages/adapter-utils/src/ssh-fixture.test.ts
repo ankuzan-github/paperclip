@@ -1,5 +1,5 @@
 import { execFile, spawn } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readlink, rm, stat, symlink, writeFile } from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -756,7 +756,8 @@ describe("ssh env-lab fixture", () => {
     await git(localRepo, ["config", "user.email", "test@paperclip.dev"]);
     await writeFile(path.join(localRepo, "tracked.txt"), "base\n", "utf8");
     await writeFile(path.join(localRepo, "._tracked.txt"), "should stay local only\n", "utf8");
-    await git(localRepo, ["add", "tracked.txt"]);
+    await symlink("tracked.txt", path.join(localRepo, "tracked-link.txt"));
+    await git(localRepo, ["add", "tracked.txt", "tracked-link.txt"]);
     await git(localRepo, ["commit", "-m", "initial"]);
     const originalHead = await git(localRepo, ["rev-parse", "HEAD"]);
     await writeFile(path.join(localRepo, "tracked.txt"), "dirty local\n", "utf8");
@@ -798,6 +799,8 @@ describe("ssh env-lab fixture", () => {
 
     const restoredHead = await git(localRepo, ["rev-parse", "HEAD"]);
     expect(restoredHead).not.toBe(originalHead);
+    expect(await readlink(path.join(localRepo, "tracked-link.txt"))).toBe("tracked.txt");
+    expect(await readFile(path.join(localRepo, "tracked-link.txt"), "utf8")).toBe("remote dirty\n");
     expect(await git(localRepo, ["log", "-1", "--pretty=%s"])).toBe("remote update");
     expect(await git(localRepo, ["status", "--short"])).toContain("M tracked.txt");
     expect(await git(localRepo, ["status", "--short"])).not.toContain("._tracked.txt");
