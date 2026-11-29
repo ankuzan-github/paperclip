@@ -420,6 +420,27 @@ export function parseIssueExecutionState(input: unknown): IssueExecutionState | 
   return parsed.data;
 }
 
+export function buildExecutionStageWakeContext(state: IssueExecutionState) {
+  if (state.status !== "pending" && state.status !== "changes_requested") return null;
+
+  const changesRequested = state.status === "changes_requested";
+  // Delivery executes reviewed work, so its participant needs delivery instructions.
+  const wakeRole = changesRequested ? "executor"
+    : state.currentStageType === "delivery" ? "deliverer"
+    : state.currentStageType === "approval" ? "approver"
+    : "reviewer";
+  return {
+    wakeRole,
+    stageId: state.currentStageId,
+    stageType: state.currentStageType,
+    currentParticipant: state.currentParticipant,
+    returnAssignee: state.returnAssignee,
+    reviewRequest: state.reviewRequest ?? null,
+    lastDecisionOutcome: state.lastDecisionOutcome,
+    allowedActions: changesRequested ? ["address_changes", "resubmit"] : ["approve", "request_changes"],
+  };
+}
+
 export function assigneePrincipal(input: AssigneeLike): IssueExecutionStagePrincipal | null {
   if (input.assigneeAgentId) {
     return { type: "agent", agentId: input.assigneeAgentId, userId: null };
@@ -506,7 +527,7 @@ function selectStageParticipant(
  * Rejects a stage approval whose comment lacks the stage's required evidence
  * line. The pattern checks the shape of the evidence, not its truth.
  */
-function assertApprovalCommentMatchesStagePattern(stage: IssueExecutionStage, commentBody: string) {
+export function assertApprovalCommentMatchesStagePattern(stage: IssueExecutionStage, commentBody: string) {
   const pattern = stage.approvalCommentPattern;
   if (!pattern) return;
   // Multiline so `^` anchors any line: the evidence line need not be first.
@@ -517,7 +538,7 @@ function assertApprovalCommentMatchesStagePattern(stage: IssueExecutionStage, co
   );
 }
 
-function stageHasParticipant(stage: IssueExecutionStage, participant: IssueExecutionStagePrincipal | null): boolean {
+export function stageHasParticipant(stage: IssueExecutionStage, participant: IssueExecutionStagePrincipal | null): boolean {
   if (!participant) return false;
   return stage.participants.some((candidate) => principalsEqual(candidate, participant));
 }

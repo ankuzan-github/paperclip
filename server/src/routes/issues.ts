@@ -65,6 +65,7 @@ import { queuedInteractionId, readQueuedInteractionResponse, hasQueuedInteractio
 import { deliverConversationComments, heldConversationComments, isConversation } from "../services/agent-conversations.js";
 import { assertOnboardingFirstTaskDependenciesAllowed } from "../services/onboarding-first-task-admission.js";
 import { resolveChatTaskAssignment } from "../services/chat-task-assignment.js";
+import { restoreIssueRoute } from "../services/issue-route-restoration.js";
 import { issueRecoveryActionReadModel } from "../services/issue-recovery-actions.js";
 import { inspectWorkspaceSource } from "../services/workspace-source-inspection.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
@@ -117,6 +118,7 @@ import {
 } from "@paperclipai/db";
 import {
   addIssueCommentSchema,
+  issueRouteRestorationRequestSchema,
   acceptIssueThreadInteractionSchema,
   resolveConfirmationFromCommentSchema,
   attachmentArtifactWorkProductMetadataSchema,
@@ -384,6 +386,7 @@ import {
 } from "../services/company-search-rate-limit.js";
 import {
   applyIssueExecutionPolicyTransition,
+  buildExecutionStageWakeContext,
   normalizeIssueExecutionPolicy,
   parseIssueExecutionState,
   redactIssueMonitorExternalRef,
@@ -541,16 +544,6 @@ type ActivityExecutionParticipant = Pick<
   NormalizedExecutionPolicy["stages"][number]["participants"][number],
   "type" | "agentId" | "userId"
 >;
-type ExecutionStageWakeContext = {
-  wakeRole: "reviewer" | "approver" | "deliverer" | "executor";
-  stageId: string | null;
-  stageType: ParsedExecutionState["currentStageType"];
-  currentParticipant: ParsedExecutionState["currentParticipant"];
-  returnAssignee: ParsedExecutionState["returnAssignee"];
-  reviewRequest: ParsedExecutionState["reviewRequest"];
-  lastDecisionOutcome: ParsedExecutionState["lastDecisionOutcome"];
-  allowedActions: string[];
-};
 type SuccessfulRunHandoffActivityRow = {
   entityId: string;
   action: string;
@@ -2192,23 +2185,6 @@ function isApprovalReviewComment(body: string) {
   );
 }
 
-function buildExecutionStageWakeContext(input: {
-  state: ParsedExecutionState;
-  wakeRole: ExecutionStageWakeContext["wakeRole"];
-  allowedActions: string[];
-}): ExecutionStageWakeContext {
-  return {
-    wakeRole: input.wakeRole,
-    stageId: input.state.currentStageId,
-    stageType: input.state.currentStageType,
-    currentParticipant: input.state.currentParticipant,
-    returnAssignee: input.state.returnAssignee,
-    reviewRequest: input.state.reviewRequest ?? null,
-    lastDecisionOutcome: input.state.lastDecisionOutcome,
-    allowedActions: input.allowedActions,
-  };
-}
-
 function summarizeIssueRelationForActivity(relation: {
   id: string;
   identifier: string | null;
@@ -2893,24 +2869,13 @@ function buildExecutionStageWakeup(input: {
       );
     if (!agentId || !stageChanged) return null;
 
-    // A delivery participant is the executor shipping reviewed work, not a
-    // reviewer of it: the wake must say so or the prompt tells it not to act.
     const reason =
       nextState.currentStageType === "approval"
         ? "execution_approval_requested"
         : nextState.currentStageType === "delivery"
           ? "execution_delivery_requested"
           : "execution_review_requested";
-    const executionStage = buildExecutionStageWakeContext({
-      state: nextState,
-      wakeRole:
-        nextState.currentStageType === "approval"
-          ? "approver"
-          : nextState.currentStageType === "delivery"
-            ? "deliverer"
-            : "reviewer",
-      allowedActions: ["approve", "request_changes"],
-    });
+    const executionStage = buildExecutionStageWakeContext(nextState);
 
     return {
       agentId,
@@ -2952,11 +2917,7 @@ function buildExecutionStageWakeup(input: {
       );
     if (!agentId || !becameChangesRequested) return null;
 
-    const executionStage = buildExecutionStageWakeContext({
-      state: nextState,
-      wakeRole: "executor",
-      allowedActions: ["address_changes", "resubmit"],
-    });
+    const executionStage = buildExecutionStageWakeContext(nextState);
 
     return {
       agentId,
@@ -5211,8 +5172,9 @@ export function issueRoutes(
       status: string;
     },
     action: "issue:comment" | "issue:read" | "issue:mutate",
+    issueAccess = access,
   ) {
-    return access.decide({
+    return issueAccess.decide({
       actor: req.actor,
       action,
       resource: {
@@ -10279,6 +10241,28 @@ export function issueRoutes(
       actions: [...(active ? [active] : []), ...retainedHolds
         .filter(action => action.id !== active?.id).map(issueRecoveryActionReadModel)],
     });
+  });
+
+  router.post("/issues/:id/execution-policy/restore-from-activity", validate(issueRouteRestorationRequestSchema), async (req, res) => {
+    assertBoard(req);
+    const issue = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Issue not found");
+    if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
+
+    const result = await restoreIssueRoute({
+      db,
+      issueId: issue.id,
+      companyId: issue.companyId,
+      operatorId: getActorInfo(req).actorId,
+      request: req.body,
+      authorize: async (tx, lockedIssue) => {
+        const issueAccess = accessService(tx);
+        if (!(await decideIssueAccess(req, lockedIssue, "issue:read", issueAccess)).allowed)
+          throw notFound("Issue not found");
+        const decision = await decideIssueAccess(req, lockedIssue, "issue:mutate", issueAccess);
+        if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
+      },
+    });
+    res.json(result);
   });
 
   router.post("/issues/:id/retry", validate(taskRetrySchema), async (req, res) => {

@@ -43,6 +43,7 @@ const EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASONS = new Set([
   "execution_review_requested",
   "execution_approval_requested",
   "execution_delivery_requested",
+  "issue_execution_policy_restored",
 ]);
 const HEARTBEAT_RUN_TERMINAL_STATUSES = new Set([
   "succeeded",
@@ -170,6 +171,14 @@ async function runReleaseDrain(
       );
     }
     processedWakeIds.add(candidate.id);
+
+    if (candidate.staleRestoredRoute) {
+      await ports.transaction.cancelDeferredWake({
+        companyId: run.companyId, wakeId: candidate.id, agentId: candidate.agentId,
+        reason: "Restored route is no longer current", now: input.now,
+      });
+      continue;
+    }
 
     if (locked.handoffAssigneeAgentId && candidate.agentId !== locked.handoffAssigneeAgentId) {
       preservedWakeIds.push(candidate.id);
