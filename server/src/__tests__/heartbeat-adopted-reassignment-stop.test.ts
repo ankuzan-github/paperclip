@@ -43,7 +43,7 @@ const support = await getEmbeddedPostgresTestSupport();
   });
   afterAll(async () => { await database?.cleanup(); });
 
-  async function seed(options: { recordedStart: (observed: Date) => Date }) {
+  async function seed(options: { recordedStart: (observed: Date) => Date; processHostHash?: string }) {
     const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
     children.add(child);
     const pid = child.pid!;
@@ -67,7 +67,7 @@ const support = await getEmbeddedPostgresTestSupport();
       id: runId, companyId, agentId: implementerId, runtimeMode: "legacy", runtimeModeResolvedAt: startedAt,
       status: "running", startedAt, contextSnapshot: { issueId, taskId: issueId },
       processPid: pid, processGroupId: pid, processStartedAt: options.recordedStart(observed),
-      processHostHash: currentProcessSpaceHash(),
+      processHostHash: options.processHostHash ?? currentProcessSpaceHash(),
       resultJson: { hotRestart: { adopted: true, adoptedAt: new Date().toISOString(), processPid: pid, processGroupId: pid } },
     });
     await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, issueId));
@@ -123,5 +123,16 @@ const support = await getEmbeddedPostgresTestSupport();
       executionCancellation: { state: "acknowledged", proof: "local_process_exit" },
     });
     expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.companyId, f.companyId))).toHaveLength(0);
+  });
+
+  it("leaves the Stop unacknowledged and the process alone when its identity cannot be proven", async () => {
+    // Recorded in another PID space: a live PID here says nothing about it.
+    const f = await seed({ recordedStart: observed => observed, processHostHash: "0".repeat(32) });
+
+    const cancelled = await stopForReassignment(heartbeatService(db), f.runId);
+
+    expect(alive(f.pid)).toBe(true);
+    expect(cancelled).toMatchObject({ status: "cancelled", errorCode: "issue_reassigned" });
+    expect(cancelled!.resultJson).toMatchObject({ executionCancellation: { state: "requested" } });
   });
 });

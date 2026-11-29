@@ -290,8 +290,16 @@ export async function stopAdoptedHotRestartProcess(
   if (!before) return null;
   if (before.verdict === "alive") {
     if (before.reason !== "pid_alive" && before.reason !== "process_group_alive") return null;
-    await terminateHeartbeatRunProcess({ pid: run.processPid, processGroupId: run.processGroupId,
-      graceMs: options.graceMs, signal: options.signal });
+    try {
+      await terminateHeartbeatRunProcess({ pid: run.processPid, processGroupId: run.processGroupId,
+        graceMs: options.graceMs, signal: options.signal });
+    } catch (error) {
+      // A group that survives SIGKILL (EPERM, uninterruptible wait) must not
+      // fail the caller's Stop, e.g. an issue hand-off: it stays unacknowledged.
+      logger.warn({ err: error, processPid: run.processPid, processGroupId: run.processGroupId },
+        "adopted hot-restart process did not exit on Stop");
+      return null;
+    }
     const after = await proveRunProcessGone(identity, "hot_restart_adopted_stop", probe);
     return after?.verdict === "gone" ? "local_process_exit" : null;
   }
@@ -1433,6 +1441,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     const control = stopOwnership?.control;
     const adoptedProcess = !running && !control && isAdoptedHotRestartProcess(run);
     let adoptedStopReceipt: Awaited<ReturnType<typeof stopAdoptedHotRestartProcess>> = null;
+    // From the signal until the cancelled row commits, the orphan reaper must
+    // not see the adopted child gone and fail the run as process_lost (that
+    // would schedule a retry for the previous owner of a handed-off issue).
+    let adoptedStopFence = false;
     // Capture the existing adapter owner before waiting on the run lock. Then
     // atomically fence preparation and refresh the selected runtime, so Stop
     // cannot miss a native handoff that won after its first read.
@@ -1567,6 +1579,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
                 ),
               });
             } else if (adoptedProcess) {
+              if (!activeRunExecutions.has(run.id)) {
+                activeRunExecutions.add(run.id);
+                adoptedStopFence = true;
+              }
               adoptedStopReceipt = await stopAdoptedHotRestartProcess(run, {
                 signal: agent?.adapterType === "codex_local" ? "SIGINT" : undefined,
                 graceMs: cancellationTerminationGraceMs(
@@ -1704,6 +1720,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           }
           throw error;
         } finally {
+          if (adoptedStopFence) activeRunExecutions.delete(run.id);
           if (processCancellationSettlement) {
             if (
               processRunCancellationSettlements.get(run.id) ===
