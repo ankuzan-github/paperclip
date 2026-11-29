@@ -11,6 +11,7 @@ import {
   EXECUTION_REVIEW_PARTICIPANT_RECOVERY_RETRY_REASON,
   isConfigurationIncompleteFailedRun,
   isWorkspaceValidationFailedRun,
+  parseObject,
   readNonEmptyString,
 } from "../domain/values.js";
 import type {
@@ -175,6 +176,26 @@ async function runReleaseDrain(
       continue;
     }
 
+    const qaResumeReturnDecisionId = readNonEmptyString(candidate.payload.qaResumeReturnDecisionId);
+    if (qaResumeReturnDecisionId && (
+      issue.status !== "in_review" ||
+      issue.assigneeUserId ||
+      issue.assigneeAgentId !== candidate.agentId ||
+      issue.executionState?.currentStageType !== "review" ||
+      currentAgentParticipant(issue)?.agentId !== candidate.agentId ||
+      issue.executionState?.currentStageId !== parseObject(candidate.payload.executionStage).stageId ||
+      issue.executionState?.lastDecisionId !== qaResumeReturnDecisionId
+    )) {
+      await ports.transaction.cancelDeferredWake({
+        companyId: run.companyId,
+        wakeId: candidate.id,
+        agentId: candidate.agentId,
+        reason: "The saved QA return no longer matches the pending stage",
+        now: input.now,
+      });
+      continue;
+    }
+
     // A lead can post its closing comment before committing Done. Check
     // again when the source run releases its queue, using every original
     // comment ID so coalesced human or unrelated input is never hidden.
@@ -246,6 +267,16 @@ async function runReleaseDrain(
     const liveCommentIdsDiffer = liveness.liveNonSelfCommentIds.length !== candidate.queuedCommentIds.length;
 
     const deferredAgent = await ports.transaction.findInvokableAgent({ companyId: run.companyId, agentId: candidate.agentId });
+    if (qaResumeReturnDecisionId && deferredAgent?.wakeOnDemand === false) {
+      await ports.transaction.cancelDeferredWake({
+        companyId: run.companyId,
+        wakeId: candidate.id,
+        agentId: candidate.agentId,
+        reason: "On-demand wakes are disabled for the QA participant",
+        now: input.now,
+      });
+      continue;
+    }
     const pauseHold = await ports.transaction.getPauseHoldFacts({
       companyId: run.companyId,
       issueId: issue.id,
@@ -777,7 +808,8 @@ export type AdmitWakeBehindIssueExecutionInput = {
   agentId: string;
   agentNameKey: string | null;
   issueExecutionAgentNameKey: string | null;
-  activeExecutionRun: WakeAdmissionActiveExecutionRun;
+  /** The current run, or null when a saved stage wake has priority. */
+  activeExecutionRun: WakeAdmissionActiveExecutionRun | null;
   allowRunCoalescing?: boolean;
   durableReceipt?: DurableWakeAdmissionReceipt;
   reason?: string | null;
@@ -797,10 +829,8 @@ export type AdmitWakeBehindIssueExecutionInput = {
 export type { AdmitWakeBehindIssueExecutionResult };
 
 /**
- * Decides and applies the admission outcome for a wake that arrives while
- * an active execution run already holds the issue's execution lock: merge
- * it into that run (coalesce), hold it behind the run (defer), or leave it
- * for the caller to queue as an ordinary wake (proceed).
+ * Admits incoming wakes behind an active run or a saved stage wake that
+ * already owns the next turn.
  */
 export function createAdmitWakeBehindIssueExecution(deps: {
   reader: WakeAdmissionReader;
@@ -817,9 +847,10 @@ export function createAdmitWakeBehindIssueExecution(deps: {
         (input.requestedByActorType !== "user" || !manualUserWakeActorId)) {
       throw new Error("wake-queue: manual wake requires an authenticated user");
     }
-    const isSameExecutionAgent = await deps.reader.isSameExecutionAgent(scope, {
+    const activeRun = input.activeExecutionRun;
+    const isSameExecutionAgent = activeRun !== null && await deps.reader.isSameExecutionAgent(scope, {
       companyId: input.companyId,
-      activeExecutionRunAgentId: input.activeExecutionRun.agentId,
+      activeExecutionRunAgentId: activeRun.agentId,
       issueExecutionAgentNameKey: input.issueExecutionAgentNameKey,
       agentNameKey: input.agentNameKey,
     });
@@ -827,28 +858,28 @@ export function createAdmitWakeBehindIssueExecution(deps: {
     // A manual click establishes a fresh execution identity. Even a matching
     // requester can have a different originating identity on an exact retry.
     const shouldDeferFollowupWake =
-      Boolean(manualUserWakeActorId) || deps.helpers.shouldDeferFollowupWakeForSameIssue({
-        activeRunStatus: input.activeExecutionRun.status,
+      Boolean(manualUserWakeActorId) || (activeRun !== null && deps.helpers.shouldDeferFollowupWakeForSameIssue({
+        activeRunStatus: activeRun.status,
         isSameExecutionAgent,
         wakeCommentId: input.wakeCommentId,
         forceFreshSession: input.forceFreshSession,
-      });
+      }));
     const shouldQueueFollowupForRunningWake =
+      activeRun?.status === "running" &&
+      isSameExecutionAgent &&
       deps.helpers.shouldQueueFollowupForRunningIssueWake({
         contextSnapshot: input.contextSnapshot,
         wakeCommentId: input.wakeCommentId,
-      }) &&
-      input.activeExecutionRun.status === "running" &&
-      isSameExecutionAgent;
+      });
     const availableActiveExecutionRun = isSameExecutionAgent
       ? deps.helpers.filterZombieCoalesceTarget(
-          input.activeExecutionRun,
+          activeRun,
           input.liveRunExecutions,
         )
-      : input.activeExecutionRun;
+      : activeRun;
 
     const sameDurableActor =
-      !input.durableReceipt ||
+      !activeRun || !input.durableReceipt ||
       (await deps.reader.matchesActiveWakeActor(scope, {
         companyId: input.companyId,
         wakeupRequestId: availableActiveExecutionRun?.wakeupRequestId ?? null,
@@ -857,15 +888,18 @@ export function createAdmitWakeBehindIssueExecution(deps: {
       }));
     // A resolved card never merges with comments or another card.
     const interactionReceipt = Boolean(input.contextSnapshot.interactionId || input.payload?.interactionId);
-    const decision = decideWakeAdmission({
-      allowRunCoalescing: wakeMustNotJoinActiveRun(input.activeExecutionRun.contextSnapshot, input.contextSnapshot, interactionReceipt)
+    const qaResumeAwaitingDispatch = activeRun?.status === "queued" &&
+      Boolean(readNonEmptyString(parseObject(activeRun.contextSnapshot).qaResumeReturnDecisionId));
+    const decision = activeRun ? decideWakeAdmission({
+      allowRunCoalescing: qaResumeAwaitingDispatch ||
+        wakeMustNotJoinActiveRun(activeRun.contextSnapshot, input.contextSnapshot, interactionReceipt)
         ? false : input.allowRunCoalescing,
       sameDurableActor,
       isSameExecutionAgent,
       shouldDeferFollowupWake,
       shouldQueueFollowupForRunningWake,
       availableActiveExecutionRunPresent: availableActiveExecutionRun !== null,
-    });
+    }) : { kind: "defer" as const };
 
     if (decision.kind === "proceed") return { kind: "proceed" };
 

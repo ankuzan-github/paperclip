@@ -7,13 +7,17 @@ export function agentRunWritesRevoked(run: {
   status: string;
   resultJson?: Record<string, unknown> | null;
 } | null | undefined): boolean {
+  const startupCancellation = run?.resultJson?.startupCancellation;
+  const budgetStop = startupCancellation && typeof startupCancellation === "object" && "budgetEnforcement" in startupCancellation
+    ? startupCancellation.budgetEnforcement : null;
   const cancellation = run?.resultJson?.executionCancellation;
-  return run?.status === "cancelled" || Boolean(cancellation && typeof cancellation === "object"
-    && "state" in cancellation && cancellation.state === "requested");
+  return run?.status === "cancelled" ||
+    (budgetStop !== null && typeof budgetStop === "object" && !Array.isArray(budgetStop)) ||
+    Boolean(cancellation && typeof cancellation === "object" && "state" in cancellation && cancellation.state === "requested");
 }
 
 /** The caller must supply its write transaction, so Stop and commit serialize. */
-export async function assertAgentRunWriteAllowed(tx: Db, companyId: string, actor: {
+export async function assertAgentRunWriteAllowed(tx: Pick<Db, "select">, companyId: string, actor: {
   agentId?: string | null;
   runId?: string | null;
   stopId?: string | null;
@@ -21,6 +25,7 @@ export async function assertAgentRunWriteAllowed(tx: Db, companyId: string, acto
   if (!actor.agentId || !actor.runId) return;
   const [run] = await tx.select({ status: heartbeatRuns.status, resultJson: heartbeatRuns.resultJson,
     runtimeMode: heartbeatRuns.runtimeMode, companyId: heartbeatRuns.companyId,
+    issueId: heartbeatRuns.issueId, nativeIssueId: heartbeatRuns.nativeIssueId,
     contextSnapshot: heartbeatRuns.contextSnapshot })
     .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, actor.runId),
       eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, actor.agentId)))

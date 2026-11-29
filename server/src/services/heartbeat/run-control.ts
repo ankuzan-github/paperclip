@@ -130,6 +130,8 @@ import {
 } from "../native-runtime/index.js";
 import { runningProcesses } from "../../adapters/index.js";
 import { parseObject } from "../../adapters/utils.js";
+import { proveRunProcessGone } from "../run-process-owner.js";
+import type { ProcessProbe } from "../owner-proof.js";
 import { isNativeRunnerOwnershipHeld, nativeManualAdmissionOwnerColumns, nativeRunnerOwnershipNotHeldCondition } from "../native-runtime/native-runner-ownership.js";
 import { readNativeStartupCleanup, acknowledgeNativeStartupCleanup } from "../native-runtime/native-startup-cleanup.js";
 import {
@@ -252,6 +254,56 @@ export async function terminateHeartbeatRunProcess(input: {
     },
     { forceAfterMs: input.graceMs, signal: input.signal },
   );
+}
+
+type AdoptedProcessRun = Pick<typeof heartbeatRuns.$inferSelect, "runtimeMode" | "status" | "resultJson" |
+  "processPid" | "processGroupId" | "processStartedAt" | "processHostHash">;
+
+/** A legacy run this server adopted across a hot restart: its child is alive
+ * but was spawned by the previous server, so `runningProcesses` has no handle. */
+export function isAdoptedHotRestartProcess(run: AdoptedProcessRun) {
+  return run.runtimeMode === "legacy" && run.status === "running" &&
+    parseObject(parseObject(run.resultJson).hotRestart).adopted === true &&
+    Boolean(run.processPid || run.processGroupId);
+}
+
+/**
+ * Fork (Cards): an adopted child has no handle in `runningProcesses`, so Stop
+ * reaches it by its recorded identity. A Stop left `requested` parks the task
+ * for manual reconciliation (`legacy_execution_requires_reconciliation`, every
+ * later wake of the next participant is skipped), so the receipt is written
+ * only once the child is proven gone.
+ *
+ * Signals go only to a process the shared prover recognizes by its recorded
+ * start time (a recycled PID or group belongs to someone else). Returns the
+ * receipt only when the prover then reports the child gone; otherwise null and
+ * the Stop stays unacknowledged, as before.
+ */
+export async function stopAdoptedHotRestartProcess(
+  run: AdoptedProcessRun,
+  options: { graceMs: number; signal?: NodeJS.Signals },
+  probe?: ProcessProbe,
+): Promise<"local_process_exit" | null> {
+  const identity = { processPid: run.processPid, processGroupId: run.processGroupId,
+    processStartedAt: run.processStartedAt, processHostHash: run.processHostHash };
+  const before = await proveRunProcessGone(identity, "hot_restart_adopted_stop", probe);
+  if (!before) return null;
+  if (before.verdict === "alive") {
+    if (before.reason !== "pid_alive" && before.reason !== "process_group_alive") return null;
+    try {
+      await terminateHeartbeatRunProcess({ pid: run.processPid, processGroupId: run.processGroupId,
+        graceMs: options.graceMs, signal: options.signal });
+    } catch (error) {
+      // A group that survives SIGKILL (EPERM, uninterruptible wait) must not
+      // fail the caller's Stop, e.g. an issue hand-off: it stays unacknowledged.
+      logger.warn({ err: error, processPid: run.processPid, processGroupId: run.processGroupId },
+        "adopted hot-restart process did not exit on Stop");
+      return null;
+    }
+    const after = await proveRunProcessGone(identity, "hot_restart_adopted_stop", probe);
+    return after?.verdict === "gone" ? "local_process_exit" : null;
+  }
+  return before.verdict === "gone" ? "local_process_exit" : null;
 }
 
 export async function cancelHeartbeatNativeRun(input: {
@@ -1387,6 +1439,12 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         ? captureAdapterStopOwnership(run.id)
         : undefined;
     const control = stopOwnership?.control;
+    const adoptedProcess = !running && !control && isAdoptedHotRestartProcess(run);
+    let adoptedStopReceipt: Awaited<ReturnType<typeof stopAdoptedHotRestartProcess>> = null;
+    // From the signal until the cancelled row commits, the orphan reaper must
+    // not see the adopted child gone and fail the run as process_lost (that
+    // would schedule a retry for the previous owner of a handed-off issue).
+    let adoptedStopFence = false;
     // Capture the existing adapter owner before waiting on the run lock. Then
     // atomically fence preparation and refresh the selected runtime, so Stop
     // cannot miss a native handoff that won after its first read.
@@ -1520,6 +1578,18 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
                   options.terminationGraceMs,
                 ),
               });
+            } else if (adoptedProcess) {
+              if (!activeRunExecutions.has(run.id)) {
+                activeRunExecutions.add(run.id);
+                adoptedStopFence = true;
+              }
+              adoptedStopReceipt = await stopAdoptedHotRestartProcess(run, {
+                signal: agent?.adapterType === "codex_local" ? "SIGINT" : undefined,
+                graceMs: cancellationTerminationGraceMs(
+                  Number(parseObject(agent?.adapterConfig).graceSec) || 15,
+                  options.terminationGraceMs,
+                ),
+              });
             }
             terminationSettled = true;
           } finally {
@@ -1594,14 +1664,15 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
                       // A scheduler placeholder has no process to acknowledge.
                       // Preserve its normal release policy instead of treating
                       // it as an operator stop of provider work.
-                      ...(processCancellationSettlement && agent && running && (
+                      ...(agent && ((processCancellationSettlement && running && (
                         (Number.isInteger(running.child.pid) && (running.child.pid ?? 0) > 0) ||
                         (Number.isInteger(running.processGroupId) && (running.processGroupId ?? 0) > 0)
-                      )
+                      )) || adoptedStopReceipt)
                         ? mergeRunStopMetadataForAgent(agent, "cancelled", {
                             resultJson: {
                               ...resultJson,
-                              executionCancellation: { state: "acknowledged", acknowledgedAt: finishedAt.toISOString() },
+                              executionCancellation: { state: "acknowledged", acknowledgedAt: finishedAt.toISOString(),
+                                ...(adoptedStopReceipt ? { proof: adoptedStopReceipt } : {}) },
                             },
                             errorCode, errorMessage: reason,
                           })
@@ -1649,6 +1720,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           }
           throw error;
         } finally {
+          if (adoptedStopFence) activeRunExecutions.delete(run.id);
           if (processCancellationSettlement) {
             if (
               processRunCancellationSettlements.get(run.id) ===
