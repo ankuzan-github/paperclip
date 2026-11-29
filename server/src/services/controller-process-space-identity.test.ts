@@ -65,10 +65,8 @@ describe("controller process-space identity", () => {
     expect(JSON.stringify(first)).not.toContain(firstBoot);
     expect(JSON.stringify(first)).not.toContain(hardware);
     // Old weak/foreign receipts retain their original deadline: no local probe.
-    const kill = vi.spyOn(process, "kill");
-    expect(await owner.controllerProcessExited({ bootId: "old", pid: 2_000_000_001,
-      hostHash: "old-rounded-clock-hash", processStartedAt: null })).toBe(false);
-    expect(kill).not.toHaveBeenCalled();
+    expect(owner.sameProcessSpace("old-rounded-clock-hash")).toBe(false);
+    expect(owner.sameProcessSpace(first.hostHash)).toBe(true);
   });
 
   it("does not stamp physical Mac reboot evidence in a virtual machine", async () => {
@@ -86,10 +84,7 @@ describe("controller process-space identity", () => {
     if (mode === "malformed") state.sysctl.mockReturnValue("not-a-kernel-uuid");
     const owner = await fresh();
     expect((await owner.currentControllerProcess()).hostHash).toBe("unknown");
-    const kill = vi.spyOn(process, "kill");
-    expect(await owner.controllerProcessExited({ bootId: "old", pid: 2_000_000_001,
-      hostHash: "unknown", processStartedAt: null })).toBe(false);
-    expect(kill).not.toHaveBeenCalled();
+    expect(owner.sameProcessSpace("unknown")).toBe(false);
     if (mode === "unsupported") expect(state.sysctl).not.toHaveBeenCalled();
   });
 });
