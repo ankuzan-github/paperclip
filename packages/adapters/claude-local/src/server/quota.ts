@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { createRequire } from "node:module";
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -188,6 +189,35 @@ export async function readIsolatedClaudeKeychainToken(loginHome: string): Promis
   return readClaudeTokenFromKeychain(isolatedKeychainService(loginHome));
 }
 
+/** Refresh only the configured isolated subscription, without starting a CLI or model turn. */
+export async function refreshProfileQuota(directory: string, account: string, profile: string): Promise<void> {
+  const gate = createRequire(import.meta.url)("../../bin/archive-reader-gate.cjs");
+  const policy = gate.readPolicy(directory);
+  if (!path.isAbsolute(profile) || policy.profileDirectory !== profile || policy.account !== account || policy.stopped !== false) return;
+  const currentAccount = async () => JSON.parse(await fs.readFile(path.join(profile, ".claude.json"), "utf8")).oauthAccount?.accountUuid;
+  if (await currentAccount() !== account) return;
+  const token = await readClaudeTokenFromFile(path.join(profile, ".credentials.json"))
+    ?? await readClaudeTokenFromFile(path.join(profile, "credentials.json"))
+    ?? await readIsolatedClaudeKeychainToken(profile);
+  if (!token) return;
+  const started = Date.now();
+  const usage = await readClaudeUsage(token);
+  if (await currentAccount() !== account) return;
+  function window(entry: AnthropicUsageWindow | null | undefined) {
+    const percent = entry?.utilization;
+    if (typeof percent !== "number" || !Number.isFinite(percent) || percent < 0 || percent > 100 || !entry?.resets_at) return null;
+    const resetsAt = Math.floor(Date.parse(entry.resets_at) / 1000);
+    if (!Number.isSafeInteger(resetsAt) || resetsAt * 1000 <= started) return null;
+    return {utilization: percent / 100, resetsAt};
+  }
+  const five = window(usage.five_hour);
+  const week = window(usage.seven_day);
+  if (!five || !week) return;
+  gate.observe(directory, account, {type: "rate_limit_event", rate_limit_info: {
+    unifiedWindows: {five_hour: five, seven_day: {...week, status: week.utilization >= 1 ? "rejected" : "allowed"}},
+  }}, started);
+}
+
 export async function readClaudeToken(options: { allowKeychain?: boolean } = {}): Promise<string | null> {
   const configDir = claudeConfigDir();
   for (const filename of [".credentials.json", "credentials.json"]) {
@@ -271,7 +301,7 @@ export async function fetchWithTimeout(url: string, init: RequestInit, ms = 8000
   }
 }
 
-export async function fetchClaudeQuota(token: string, signal?: AbortSignal): Promise<QuotaWindow[]> {
+async function readClaudeUsage(token: string, signal?: AbortSignal): Promise<AnthropicUsageResponse> {
   const resp = await fetchWithTimeout("https://api.anthropic.com/api/oauth/usage", {
     signal,
     headers: {
@@ -280,7 +310,11 @@ export async function fetchClaudeQuota(token: string, signal?: AbortSignal): Pro
     },
   });
   if (!resp.ok) throw new Error(`anthropic usage api returned ${resp.status}`);
-  const body = (await resp.json()) as AnthropicUsageResponse;
+  return await resp.json() as AnthropicUsageResponse;
+}
+
+export async function fetchClaudeQuota(token: string, signal?: AbortSignal): Promise<QuotaWindow[]> {
+  const body = await readClaudeUsage(token, signal);
   const windows: QuotaWindow[] = [];
 
   if (body.five_hour != null) {

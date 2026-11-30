@@ -1,3 +1,9 @@
+import { subscriptionAllowsDispatch } from "./subscription-reserve.js";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { createRequire } from "node:module";
+import { documentService } from "../documents.js";
 import { randomUUID } from "node:crypto";
 import { contextCompactionService } from "../context-compaction.js";
 import { claimNativeSessionResumptions } from "../native-runtime/native-finalization-reconciler.js";
@@ -1518,6 +1524,129 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     deps.canStartNewExternalBotWork.mockResolvedValue(true);
     expect(await queue.startNextQueuedRunForAgent(agent.id)).toEqual([expect.objectContaining({ id: run.id, status: "running" })]);
     expect(deps.executeRun).toHaveBeenCalledExactlyOnceWith(run.id);
+  });
+
+  it("holds the eight reserve-pilot wakes across queue restart, admits the owner and meters recovery", async () => {
+    const [company] = await db.insert(companies).values({name: "Reserve pilot", issuePrefix: "RS"}).returning();
+    const directory = await mkdtemp(path.join(tmpdir(), "reserve-queue-"));
+    const gate = createRequire(import.meta.url)("@paperclipai/adapter-claude-local/archive-reader-gate");
+    const account = "offline-fixture";
+    const setPolicy = async (stopped: boolean) => writeFile(path.join(directory, "policy.json"),
+      JSON.stringify({account, profileDirectory: directory, stopped, reservePercent: 25}));
+    try {
+      await writeFile(path.join(directory, ".claude.json"), JSON.stringify({oauthAccount: {accountUuid: account}}));
+      await setPolicy(true);
+      const roles = await db.insert(agents).values(["QA", "PM"].map(name => ({companyId: company.id, name,
+        role: "engineer", status: "idle", adapterType: "claude_local", adapterConfig: {env: {CLAUDE_CONFIG_DIR: {type: "plain", value: directory}}}}))).returning();
+      vi.stubEnv("PAPERCLIP_ARCHIVE_ADMISSION_DIR", directory);
+      vi.stubEnv("PAPERCLIP_ROOT_RESERVE_COMPANY_ID", company.id);
+      vi.stubEnv("PAPERCLIP_ROOT_RESERVE_AGENT_IDS", roles.map(role => role.id).join(","));
+      const deps = callbacks(db);
+      deps.getAgent.mockImplementation(async id => roles.find(role => role.id === id)!);
+      const freshQueue = () => createHeartbeatQueue(db, deps);
+      const history = [2051, 2262, 2280, 2282, 2283, 2226, 2284, 2285];
+      const archive = new Set([2051, 2282, 2283, 2284]);
+      const runs = [];
+      for (const number of history) {
+        const agent = archive.has(number) ? roles[0] : roles[1];
+        const [issue] = await db.insert(issues).values({companyId: company.id, title: String(number),
+          issueNumber: number, status: "in_progress", assigneeAgentId: agent.id}).returning();
+        if (archive.has(number)) await documentService(db).upsertIssueDocument({issueId: issue.id,
+          key: "archive-reader-manifest", title: "Reader inputs", format: "markdown", body: "{}"});
+        const [wake] = await db.insert(agentWakeupRequests).values({companyId: company.id, agentId: agent.id,
+          source: "assignment", requestedByActorType: "system", requestedByActorId: "test-owner"}).returning();
+        const [run] = await db.insert(heartbeatRuns).values({companyId: company.id, agentId: agent.id,
+          issueId: issue.id, responsibleUserId: "queue-test-user", invocationSource: "assignment", status: "queued", wakeupRequestId: wake.id,
+          contextSnapshot: {issueId: issue.id, requestedByActorType: "user"}}).returning();
+        await db.update(agentWakeupRequests).set({runId: run.id}).where(eq(agentWakeupRequests.id, wake.id));
+        runs.push(run);
+      }
+      const dispatch = async () => {
+        const queue = freshQueue();
+        return (await Promise.all(roles.map(role => queue.startNextQueuedRunForAgent(role.id)))).flat();
+      };
+      expect(await dispatch()).toHaveLength(0);
+      expect(await dispatch()).toHaveLength(0);
+      expect(deps.executeRun).not.toHaveBeenCalled();
+      const parked = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, company.id));
+      expect(parked).toHaveLength(8);
+      expect(parked.every(row => row.status === "queued" && !row.startedAt)).toBe(true);
+      await setPolicy(false);
+      gate.observe(directory, account, {type: "rate_limit_event", rate_limit_info: {unifiedWindows: {
+        five_hour: {utilization: 0.76, resetsAt: Math.floor(Date.now()/1000) + 200}}}});
+      expect(await dispatch()).toHaveLength(0);
+      const [wait] = await db.execute<{total: number}>(sql`select count(*)::int as total from heartbeat_run_events
+        where company_id = ${company.id} and event_type = 'reserve_root_wait' and payload->>'reason' = 'reserve'`);
+      expect(wait.total).toBeGreaterThan(0);
+      await db.insert(companyMemberships).values({companyId: company.id, principalType: "user", principalId: "test-owner",
+        membershipRole: "owner", status: "active"});
+      const owner = runs[2];
+      await db.update(agentWakeupRequests).set({requestedByActorType: "user", reason: "secret_proposal_resolved", triggerDetail: "system"})
+        .where(eq(agentWakeupRequests.id, owner.wakeupRequestId!));
+      expect(await freshQueue().claimQueuedRun(owner)).toBeNull();
+      await db.update(agentWakeupRequests).set({source: "on_demand", reason: "manual", triggerDetail: "manual"})
+        .where(eq(agentWakeupRequests.id, owner.wakeupRequestId!));
+      expect((await freshQueue().claimQueuedRun(owner))?.id).toEqual(owner.id);
+      await db.update(heartbeatRuns).set({status: "succeeded", startedAt: new Date(Date.now() - 60000)}).where(eq(heartbeatRuns.id, owner.id));
+      await setPolicy(false);
+      gate.observe(directory, account, {type: "rate_limit_event", rate_limit_info: {unifiedWindows: {
+        five_hour: {utilization: 0.1, resetsAt: Math.floor(Date.now()/1000) + 300}}}});
+      const released = await dispatch();
+      expect(released).toHaveLength(1);
+      expect(released[0].agentId).toBe(roles[1].id);
+      expect(await dispatch()).toHaveLength(0);
+      const first = released[0];
+      // The spacing has expired, but this observation was already spent.
+      await db.execute(sql`update heartbeat_run_events set payload = jsonb_set(payload, '{grantedAt}',
+        to_jsonb(${Date.now() - 20000}::bigint)) where company_id = ${company.id}
+        and run_id = ${first.id} and event_type = 'reserve_root_grant'`);
+      expect(await dispatch()).toHaveLength(0);
+      await setPolicy(true);
+      expect(await subscriptionAllowsDispatch(db, roles[1], first)).toBe(false);
+      expect(await subscriptionAllowsDispatch(db, roles[1], owner)).toBe(true);
+      await setPolicy(false);
+      const attempt = async (sourceId: string) => {
+        const [wake] = await db.insert(agentWakeupRequests).values({companyId: company.id, agentId: first.agentId,
+          source: "automation", reason: "transient_failure_retry", requestedByActorType: "system"}).returning();
+        const [row] = await db.insert(heartbeatRuns).values({companyId: company.id, agentId: first.agentId,
+          issueId: first.issueId, responsibleUserId: "queue-test-user", invocationSource: "automation", status: "queued",
+          retryOfRunId: sourceId, wakeupRequestId: wake.id, contextSnapshot: {issueId: first.issueId, wakeReason: "transient_failure_retry"}}).returning();
+        await db.update(agentWakeupRequests).set({runId: row.id}).where(eq(agentWakeupRequests.id, wake.id));
+        return row;
+      };
+      async function fail(id: string, secondsAgo: number) {
+        await db.execute(sql`update heartbeat_run_events set created_at = now() - interval '3 minutes'
+          where company_id = ${company.id} and run_id = ${id} and event_type = 'reserve_root_grant'`);
+        gate.observe(directory, account, {type: "rate_limit_event", rate_limit_info: {unifiedWindows: {
+          five_hour: {utilization: 0.15, resetsAt: Math.floor(Date.now()/1000) + 300}}}});
+        await db.update(issues).set({executionRunId: null, checkoutRunId: null}).where(eq(issues.executionRunId, id));
+        await db.update(heartbeatRuns).set({status: "failed", errorCode: "provider_quota",
+          startedAt: new Date(Date.now() - secondsAgo * 1000), finishedAt: new Date()}).where(eq(heartbeatRuns.id, id));
+      }
+      await fail(first.id, 45);
+      const second = await attempt(first.id);
+      expect((await freshQueue().claimQueuedRun(second))?.id).toBe(second.id);
+      await fail(second.id, 20);
+      // Progress-only scope wins even if old reserve settings are still present.
+      vi.stubEnv("PAPERCLIP_ROOT_PROGRESS_COMPANY_ID", company.id);
+      vi.stubEnv("PAPERCLIP_ROOT_PROGRESS_AGENT_IDS", roles[1].id);
+      gate.observe(directory, account, {type: "rate_limit_event", rate_limit_info: {unifiedWindows: {
+        five_hour: {utilization: 0.97, resetsAt: Math.floor(Date.now()/1000) + 300}}}});
+      vi.stubEnv("PAPERCLIP_ARCHIVE_ADMISSION_DIR", path.join(directory, "no-meter"));
+      expect(await subscriptionAllowsDispatch(db, roles[1], second)).toBe(true);
+      const third = await attempt(second.id);
+      expect(await freshQueue().claimQueuedRun(third)).toBeNull();
+      const [held] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, third.id));
+      expect(held.resultJson?.reserveHold).toBe("two_failures_without_saved_progress");
+      expect(await freshQueue().claimQueuedRun(held)).toBeNull();
+      await documentService(db).upsertIssueDocument({issueId: first.issueId!, key: "progress",
+        title: "Saved result", format: "markdown", body: "Reviewed and saved"});
+      expect((await freshQueue().claimQueuedRun(held))?.id).toBe(held.id);
+
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(directory, {recursive: true, force: true});
+    }
   });
 
   it("starts each claimed run before claiming the next, within the agent's concurrency cap", async () => {

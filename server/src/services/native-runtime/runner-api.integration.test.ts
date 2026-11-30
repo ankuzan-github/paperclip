@@ -17,6 +17,8 @@ import { createLocalAgentJwt } from "../../agent-auth-jwt.js";
 import { RUNNER_API_RESPONSE_MAX_BYTES, RUNNER_API_RESPONSE_RUN_MAX_BYTES } from "./runner-api-response-limits.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 import { finishPendingRunnerApiCaptureDeletes, RUNNER_API_CAPTURE_DELETE_FAILURE_METRIC } from "./runner-api-capture-retention.js";
+import { archiveReaderContext } from "../archive-reader-context.js";
+import { documentService } from "../documents.js";
 import { prepareHeartbeatTaskContext } from "../heartbeat/task-context.js";
 import { createHeartbeatRunPreparation } from "../heartbeat/run-preparation.js";
 import { createAssignedMcpTools } from "./assigned-mcp-tools.js";
@@ -657,6 +659,30 @@ else if(m.id!==undefined) send({id:m.id,result:{}});
     });
     await server.db.update(heartbeatRuns).set({ contextSnapshot: context }).where(eq(heartbeatRuns.id, fixture.runId));
   }
+
+  it("rebuilds the archive checkpoint from scoped durable task documents on a retry", async () => {
+    const fixture = await server.fixture();
+    await server.db.update(agents).set({adapterType: "claude_local"}).where(eq(agents.id, fixture.agentId));
+    const taskDocs = documentService(server.db);
+    const save = (key: string) => taskDocs.upsertIssueDocument({
+      issueId: fixture.issueId, key, title: key, format: "markdown", body: "private reader output",
+    });
+    await server.db.update(heartbeatRuns).set({contextSnapshot: {issueId: fixture.issueId,
+      paperclipArchiveReaderTask: true}}).where(eq(heartbeatRuns.id, fixture.runId));
+    await reprepareRun(fixture);
+    const snapshot = async () => (await server.db.select().from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, fixture.runId)))[0].contextSnapshot ?? {};
+    expect(await snapshot()).not.toHaveProperty("paperclipArchiveReaderTask");
+    await save("archive-reader-manifest");
+    await save("archive-reader-part-" + "a".repeat(24) + "-00");
+    await expect(archiveReaderContext(server.db, randomUUID(), fixture.issueId)).resolves.toBeNull();
+    await reprepareRun(fixture);
+    const updated = await snapshot();
+    expect(updated.paperclipArchiveReaderTask).toBe(true);
+    expect(updated.paperclipTaskMarkdown).toContain("1 saved result shards");
+    expect(updated.paperclipTaskMarkdown).toContain("archive_readers.py next");
+    expect(updated.paperclipTaskMarkdown).not.toContain("private reader output");
+  });
 
   it("preserves the REST skill-test credential scope after a task mode edit and restart preparation", async () => {
     const fixture = await server.fixture();

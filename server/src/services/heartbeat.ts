@@ -1,3 +1,4 @@
+import { reservePilot, subscriptionAllowsDispatch } from "./heartbeat/subscription-reserve.js";
 import { registerHeldPreparationResumer } from "./interrupted-preparation-hold-settlement.js";
 import { antigravitySwarmQuotaScope } from "./antigravity-swarm.js";
 import { registerCompletedTurnCleanupResumer } from "./native-runtime/completed-turn-cleanup-hold-settlement.js";
@@ -3210,6 +3211,13 @@ export function heartbeatService(
       ) => {
         const relinquished = async () => runOptions.nativeLeaseOwner !== undefined && await nativeRecoveryClaimRelinquished({
           db, companyId: run.companyId, runId: run.id, leaseOwner: runOptions.nativeLeaseOwner });
+        // Preparation can outlive the quota observation used to claim a legacy run.
+        // Return ownership before reserving money or entering a provider process.
+        if (run.runtimeMode === "legacy" && reservePilot(run.companyId, run.agentId)
+            && !await subscriptionAllowsDispatch(db, agent, run)) {
+          await releaseRunClaimedJustBeforeSuppression(run.id);
+          return {dispatched: false as const};
+        }
         // Admission can wait for accounting locks. Finish that wait before the
         // final ownership gate, whose callback must enter the adapter directly.
         const reservation = await measureRunPhase("execution.budget_reservation", () =>

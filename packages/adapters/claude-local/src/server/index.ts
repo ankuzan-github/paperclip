@@ -25,6 +25,7 @@ export {
   readClaudeToken,
   readIsolatedClaudeKeychainToken,
   fetchClaudeQuota,
+  refreshProfileQuota,
   fetchClaudeCliQuota,
   captureClaudeCliUsageText,
   parseClaudeCliUsageText,

@@ -13,6 +13,7 @@ import { getIssueContinuationSummaryDocument } from "../issue-continuation-summa
 import type { issueService } from "../issues.js";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import { redactQuarantinedBodyForHigherTrust, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
+import { archiveReaderContext } from "../archive-reader-context.js";
 import { getTaskPlanContext } from "../task-plan-context.js";
 import { loadResponsibilityBarGuidance } from "../responsibility-bar-guidance.js";
 import { loadAutomationConversationGuidance } from "../automation-conversation-guidance.js";
@@ -426,7 +427,18 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     : null;
   if (workflowCase) context.paperclipCase = workflowCase;
   else delete context.paperclipCase;
-  const assignmentPrefix = liveVoiceTaskPrefix + caseExecutionMarkdown(workflowCase);
+  const archive = issueRef && !isConversation(issueContext) && !isSkillTest
+    ? await archiveReaderContext(db, agent.companyId, issueRef.id)
+    : null;
+  if (archive && agent.adapterType !== "claude_local") {
+    throw new ConfigurationIncompleteFailure("Archive reader admission requires the local Claude adapter.", {
+      configurationIncomplete: { reason: "archive_reader_adapter_unavailable" },
+    });
+  }
+  if (archive) context.paperclipArchiveReaderTask = true;
+  else delete context.paperclipArchiveReaderTask;
+  const archivePrefix = archive ? archive.guidance + "\n\n" : "";
+  const assignmentPrefix = archivePrefix + liveVoiceTaskPrefix + caseExecutionMarkdown(workflowCase);
   // Experimental standing checks (enableResponsibilities): a timer wake with
   // no task carries the agent's active standing checks, rebuilt each wake.
   const standingChecks = !issueRef && experimentalInstanceSettings.enableResponsibilities === true

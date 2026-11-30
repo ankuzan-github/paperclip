@@ -4,6 +4,8 @@ import { createProviderStoppedBoundary } from "@paperclipai/adapter-utils/provid
 import { createUsageCheckpointLog } from "@paperclipai/adapter-utils/usage-checkpoint";
 import { prepareSshConversationState } from "@paperclipai/adapter-utils/ssh-conversation-state";
 import fs from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AdapterExecutionContext, AdapterExecutionResult } from "@paperclipai/adapter-utils";
@@ -443,15 +445,61 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       },
     };
   }
+  const executionTarget = readAdapterExecutionTarget({
+    executionTarget: ctx.executionTarget,
+    legacyRemoteExecution: ctx.executionTransport?.remoteExecution,
+  });
+  const archiveDirectory = process.env.PAPERCLIP_ARCHIVE_ADMISSION_DIR;
+  const gatePath = fileURLToPath(new URL("../../bin/archive-reader-gate.cjs", import.meta.url));
+  type ArchiveGate = {
+    checkWindow(directory: string | undefined, account: string): void;
+    register(directory: string, run: string, group: number | null, account: string): void;
+    observe(directory: string, account: string, event: unknown): void;
+  };
+  const archiveGate = archiveDirectory ? createRequire(import.meta.url)(gatePath) as ArchiveGate : null;
+  let quotaAccount = "";
+  if (archiveGate && !adapterExecutionTargetIsRemote(executionTarget)) {
+    const connection = parseObject(ctx.config.managedAiConnection);
+    const profile = asString(parseObject(ctx.config.env).CLAUDE_CONFIG_DIR, "");
+    if (connection.subscriptionId) quotaAccount = asString(connection.subscriptionId, "");
+    else if (path.isAbsolute(profile)) {
+      try {
+        const settings = JSON.parse(await fs.readFile(path.join(profile, ".claude.json"), "utf8"));
+        quotaAccount = asString(parseObject(settings.oauthAccount).accountUuid, "");
+      } catch { /* Unknown subscriptions cannot contribute an observation or start a reader. */ }
+    }
+  }
+  let prepareArchiveAttempt: (() => {
+    settings: string;
+    register(group: number | null): void;
+  }) | undefined;
+  if (ctx.context?.paperclipArchiveReaderTask === true) {
+    const directory = archiveDirectory;
+    try {
+      if (engineSelection.engine !== "cli" || adapterExecutionTargetIsRemote(executionTarget) || process.platform === "win32")
+        throw Error("Archive reader admission requires the local POSIX CLI.");
+      if (!archiveGate || !directory) throw Error("Archive admission is not configured.");
+      archiveGate.checkWindow(directory, quotaAccount);
+      const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
+      prepareArchiveAttempt = () => {
+        const attempt = randomUUID();
+        const command = [process.execPath, gatePath, directory, attempt].map(quote).join(" ");
+        const hooks = [{matcher: "^(Agent|Task)$", hooks: [{type: "command", command, onFailure: "block"}]}];
+        return {
+          settings: JSON.stringify({hooks: {PreToolUse: hooks, PostToolUse: hooks, PostToolUseFailure: hooks}}),
+          register: group => archiveGate.register(directory, attempt, group, quotaAccount),
+        };
+      };
+    } catch (error) {
+      return {exitCode: 1, signal: null, timedOut: false, errorCode: "archive_reader_admission_held",
+        errorMessage: error instanceof Error ? error.message : "Archive admission unavailable."};
+    }
+  }
   if (engineSelection.engine === "acp") {
     return executeClaudeAcp(ctx);
   }
 
   const { runId, agent, runtime, config, context, onLog, onMeta, onSpawn, authToken } = ctx;
-  const executionTarget = readAdapterExecutionTarget({
-    executionTarget: ctx.executionTarget,
-    legacyRemoteExecution: ctx.executionTransport?.remoteExecution,
-  });
   const executionTargetIsRemote = adapterExecutionTargetIsRemote(executionTarget);
   const executionTargetIsSandbox = executionTarget?.kind === "remote" && executionTarget.transport === "sandbox";
 
@@ -509,6 +557,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     graceSec,
     extraArgs,
   } = runtimeConfig;
+  if (prepareArchiveAttempt) env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS = "1";
   Object.assign(env, claudeSandboxPermissionEnv({ dangerouslySkipPermissions, targetIsSandbox: executionTargetIsSandbox }));
   if (ctx.observability) applyObservabilityEnvironment(env, ctx.observability);
   let loggedEnv = buildInvocationEnvForLogs(env, {
@@ -895,6 +944,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     const buildClaudeArgs = (
       resumeSessionId: string | null,
       attemptInstructionsFilePath: string | undefined,
+      archiveSettings?: string,
     ) => {
       const args = ["--print", "--output-format", "stream-json", "--verbose"];
       if (config.managedAiConnection) args.push("--setting-sources", "user");
@@ -925,6 +975,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       args.push("--add-dir", effectivePromptBundleAddDir);
       if (backgroundTasksDisabled(env)) args.push("--disallowedTools", "Monitor");
       if (extraArgs.length > 0) args.push(...extraArgs);
+      if (archiveSettings) args.push("--settings", archiveSettings);
       return args;
     };
 
@@ -977,7 +1028,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         heartbeatPromptChars: renderedPrompt.length,
       };
       const attemptInstructionsFilePath = resumeSessionId ? undefined : effectiveInstructionsFilePath;
-      const args = buildClaudeArgs(resumeSessionId, attemptInstructionsFilePath);
+      const archiveAttempt = prepareArchiveAttempt?.();
+      const args = buildClaudeArgs(resumeSessionId, attemptInstructionsFilePath, archiveAttempt?.settings);
       const commandNotes: string[] = [];
       if (!resumeSessionId) {
         commandNotes.push(`Using stable Claude prompt bundle ${promptBundle.bundleKey}.`);
@@ -1012,13 +1064,36 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       }
 
       const consumeAccounting = createClaudeStreamParser();
-      const accountingLog = createUsageCheckpointLog(onLog, ctx.onUsage, stdout => {
+      let quotaTail = "";
+      let discardQuotaLine = false;
+      const quotaLog: typeof onLog = async (stream, chunk) => {
+        await onLog(stream, chunk);
+        if (!archiveGate || !archiveDirectory || !quotaAccount || stream !== "stdout" || billingType !== "subscription") return;
+        // Large assistant records may contain quoted tool output. Only provider top-level records count.
+        const lines = chunk.split("\n");
+        for (let i = 0; i < lines.length; i++) {
+          if (!discardQuotaLine) {
+            if (quotaTail.length + lines[i].length <= 32768) quotaTail += lines[i];
+            else discardQuotaLine = true;
+          }
+          if (i < lines.length - 1) {
+            if (!discardQuotaLine && quotaTail.includes('"rate_limit_event"')) {
+              try { archiveGate.observe(archiveDirectory, quotaAccount, JSON.parse(quotaTail)); }
+              catch { /* Reader admission holds if the last verified observation expires. */ }
+            }
+            quotaTail = "";
+            discardQuotaLine = false;
+          }
+        }
+      };
+      const accountingLog = createUsageCheckpointLog(archiveDirectory ? quotaLog : onLog, ctx.onUsage, stdout => {
         const parsed = consumeAccounting(stdout);
         return { usage: parsed.usage ?? undefined, usageBasis: "per_run", costUsd: parsed.costUsd,
           provider: "anthropic", biller: isBedrockAuth(effectiveEnv) ? "aws_bedrock" : "anthropic",
           billingType, model: Object.keys(parseObject(parsed.resultJson?.modelUsage)).length > 1 ? "mixed" : parsed.model || model,
             usageByModel: claudeModelReceipts(parsed.resultJson?.modelUsage), complete: parsed.resultJson !== null };
       });
+      if (archiveAttempt) archiveGate!.checkWindow(archiveDirectory, quotaAccount);
       const proc = await runAdapterExecutionTargetProcess(runId, runtimeExecutionTarget, command, args, {
         onProcessStopped: providerStop.beginInvocation(),
         cwd,
@@ -1026,7 +1101,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         stdin: prompt,
         timeoutSec,
         graceSec,
-        onSpawn,
+        onSpawn: archiveAttempt ? async meta => {
+          archiveAttempt.register(meta.processGroupId ?? null);
+          await onSpawn?.(meta);
+        } : onSpawn,
         onRuntimeProgress: ctx.onRuntimeProgress,
         onLog: accountingLog,
         runLogTail: paperclipBridge?.runLogTail,

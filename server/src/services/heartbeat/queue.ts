@@ -1,3 +1,4 @@
+import { prepareSubscriptionMeter, recordSubscriptionGrant, subscriptionAllowsClaim } from "./subscription-reserve.js";
 import { ISSUE_ROUTE_RESTORED, ISSUE_ROUTE_RESTORATION_WAKE, isRestoredRouteWakeReceipt, readRestoredRouteWakeContext } from "../issue-route-restoration-wake.js";
 import { QUEUED_MESSAGES_DELIVERED_REASON } from "../../modules/wake-queue/index.js";
 import { connectionIntentService } from "../connection-intents.js";
@@ -1407,6 +1408,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       }
     }
 
+    await prepareSubscriptionMeter(agent, run);
     const claimedAt = new Date();
     const responsibleUserId = await resolveResponsibleUserIdForRun({
       run,
@@ -1513,6 +1515,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         throw error;
       });
     }
+    let reserveObservation: number | undefined;
+    async function allowClaim(tx: Db) {
+      const result = await subscriptionAllowsClaim(tx, agent!, run);
+      if (typeof result === "number") reserveObservation = result;
+      return result !== false;
+    }
+    async function finishReserveClaim(tx: Db, claimed: typeof run | null | undefined) {
+      if (claimed && reserveObservation !== undefined) await recordSubscriptionGrant(tx, claimed, reserveObservation);
+      confirmRunAdmissionStillOpen(claimed);
+    }
     const nativeReviewContext = readNativeReviewAssignmentContext(context);
     const queuedCommentIds = queuedCommentIdsFromRunContext(context);
     if (
@@ -1529,6 +1541,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       !nativeReviewContext && issueId && run.wakeupRequestId && queuedCommentIds.length > 0
         ? await db
             .transaction(async (tx) => {
+              if (!await allowClaim(tx as unknown as Db)) return {kind: "stale" as const, run: null};
               // Match the queue-edit lock order: issue, wake, then run. Once the
               // run becomes running, a concurrent discard must observe the
               // claimed wake and return an explicit conflict; if discard wins,
@@ -1697,7 +1710,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   )
                   .returning();
                 await bindClaimedIssueExecution(tx as unknown as Db, issueClaim.ownsIssue, claimedRun);
-                confirmRunAdmissionStillOpen(claimedRun);
+                await finishReserveClaim(tx as unknown as Db, claimedRun);
                 return claimedRun
                   ? { kind: "claimed" as const, run: claimedRun }
                   : { kind: "stale" as const, run: null };
@@ -1812,7 +1825,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 )
                 .returning();
               await bindClaimedIssueExecution(tx as unknown as Db, issueClaim.ownsIssue, claimedRun);
-              confirmRunAdmissionStillOpen(claimedRun);
+              await finishReserveClaim(tx as unknown as Db, claimedRun);
               return claimedRun
                 ? { kind: "claimed" as const, run: claimedRun }
                 : { kind: "stale" as const, run: null };
@@ -1878,15 +1891,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               if (predecessor.blocked) return null;
             }
             return tx.transaction(async (reviewTx) => {
+              if (!await allowClaim(reviewTx as unknown as Db)) return null;
               const reviewClaim = await claimQueuedNativeReviewRun(reviewTx as unknown as Db, {
                 run, claimedAt, claimValues,
                 agentNameKey: normalizeAgentNameKey(agent.name),
               });
-              confirmRunAdmissionStillOpen(reviewClaim);
+              await finishReserveClaim(reviewTx as unknown as Db, reviewClaim);
               return reviewClaim;
             });
           }
           return tx.transaction(async (claimTx) => {
+            if (!await allowClaim(claimTx as unknown as Db)) return null;
             const issueClaim = await lockIssueExecutionClaim(claimTx as unknown as Db);
             if (issueClaim.blocked) return null;
             if (run.wakeupRequestId) await claimTx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
@@ -1905,7 +1920,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "queued"),
             )).returning().then((rows) => rows[0] ?? null);
             await bindClaimedIssueExecution(claimTx as unknown as Db, issueClaim.ownsIssue, claimedRun);
-            confirmRunAdmissionStillOpen(claimedRun);
+            await finishReserveClaim(claimTx as unknown as Db, claimedRun);
             return claimedRun;
           });
         }).catch((error: unknown) => {

@@ -13,6 +13,7 @@
   },
   "type": "module",
   "exports": {
+    "./archive-reader-gate": "./bin/archive-reader-gate.cjs",
     ".": "./src/index.ts",
     "./server": "./src/server/index.ts",
     "./ui": "./src/ui/index.ts",
@@ -21,6 +22,7 @@
   "publishConfig": {
     "access": "public",
     "exports": {
+      "./archive-reader-gate": "./bin/archive-reader-gate.cjs",
       ".": {
         "types": "./dist/index.d.ts",
         "import": "./dist/index.js"
@@ -43,6 +45,7 @@
   },
   "files": [
     "dist",
+    "bin/archive-reader-gate.cjs",
     "skills"
   ],
   "scripts": {
