@@ -257,13 +257,13 @@ describe("isClaudeTransientUpstreamError", () => {
   });
 
   it("classifies the hyphenated 5-hour limit wording as provider quota and extracts the retry time", () => {
-    const now = new Date("2026-11-11T21:31:00.000Z");
-    const errorMessage = "You've hit your 5-hour limit · resets 2:30am (Asia/Nicosia)";
+    const now = new Date("2026-10-28T16:13:00.000Z");
+    const errorMessage = "You've hit your 5-hour limit · resets 5:30pm (Europe/Bratislava)";
 
     expect(isClaudeProviderQuotaError({ errorMessage })).toBe(true);
     expect(isClaudeTransientUpstreamError({ errorMessage })).toBe(false);
     expect(extractClaudeRetryNotBefore({ errorMessage }, now)?.toISOString()).toBe(
-      "2026-11-12T00:30:00.000Z",
+      "2026-10-28T16:30:00.000Z",
     );
   });
 

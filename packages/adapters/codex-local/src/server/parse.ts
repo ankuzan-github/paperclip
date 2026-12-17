@@ -85,6 +85,10 @@ export function createCodexJsonlParser() {
 
       if (type === "item.completed") {
         const item = parseObject(event.item);
+        if (item.type === "error") {
+          const message = asString(item.message, "").trim();
+          if (message) errorMessage = message;
+        }
         if (asString(item.type, "") === "agent_message") {
           const text = asString(item.text, "");
           if (text) finalMessage = text;
@@ -188,7 +192,16 @@ export function classifyCodexAuthRefreshFailure(input: {
   // 401 to stderr) is stale and must not park the run behind a reconnect card.
   if (input.errorMessage && CODEX_PROVIDER_QUOTA_RE.test(input.errorMessage)) return null;
 
-  const haystack = buildCodexErrorHaystack(input);
+  // JSONL items contain untrusted agent text and command output. A source-code
+  // review may quote an application error such as "expired refresh token";
+  // treating that as a provider failure would revoke a healthy shared account.
+  // Use only the last protocol error, plus process diagnostics. Retain plain
+  // stdout support for CLI failures that occur before the protocol starts.
+  const parsed = parseCodexJsonl(input.stdout ?? "");
+  const haystack = buildCodexErrorHaystack({
+    ...input,
+    stdout: parsed.sawProtocolEvent ? parsed.errorMessage : input.stdout,
+  });
 
   if (CODEX_REFRESH_TOKEN_REUSED_RE.test(haystack)) return "refresh_token_reused";
   if (CODEX_REFRESH_TOKEN_EXPIRED_RE.test(haystack)) return "refresh_token_expired";
