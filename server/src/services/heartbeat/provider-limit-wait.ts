@@ -28,7 +28,10 @@ export async function reconcileProviderLimitWaits(db: Db, now: Date, cutoff: Dat
   const source = alias(heartbeatRuns, "provider_limit_source");
   const candidates = await db.select({ run: { id: heartbeatRuns.id, companyId: heartbeatRuns.companyId,
     agentId: heartbeatRuns.agentId, wakeupRequestId: heartbeatRuns.wakeupRequestId,
-    scheduledRetryAt: heartbeatRuns.scheduledRetryAt, contextSnapshot: heartbeatRuns.contextSnapshot }, adapterType: agents.adapterType }).from(heartbeatRuns)
+    scheduledRetryAt: heartbeatRuns.scheduledRetryAt, contextSnapshot: heartbeatRuns.contextSnapshot },
+    adapterType: agents.adapterType,
+    quotaScope: sql<string | null>`${source.resultJson} #>> '{providerLimitWait,quotaScope}'`,
+  }).from(heartbeatRuns)
     .innerJoin(source, and(eq(source.companyId, heartbeatRuns.companyId), eq(source.id, heartbeatRuns.retryOfRunId),
       eq(source.errorCode, "provider_limit_wait")))
     .innerJoin(agents, and(eq(agents.companyId, heartbeatRuns.companyId), eq(agents.id, heartbeatRuns.agentId)))
@@ -36,11 +39,11 @@ export async function reconcileProviderLimitWaits(db: Db, now: Date, cutoff: Dat
       inArray(heartbeatRuns.scheduledRetryReason, [PROVIDER_LIMIT_WAIT_RETRY_REASON, AI_CONNECTION_POOL_WAIT_RETRY_REASON]),
       gt(heartbeatRuns.scheduledRetryAt, now), cutoff ? gte(heartbeatRuns.createdAt, cutoff) : undefined));
   const cooling = new Map<string, boolean>();
-  for (const { run, adapterType } of candidates) {
+  for (const { run, adapterType, quotaScope } of candidates) {
     const credential = runProviderLimitCredential(run.contextSnapshot);
-    const key = `${run.companyId}:${run.agentId}:${adapterType}:${JSON.stringify(credential)}`;
+    const key = `${run.companyId}:${run.agentId}:${adapterType}:${quotaScope ?? ""}:${JSON.stringify(credential)}`;
     if (!cooling.has(key)) cooling.set(key, Boolean(await agentProviderLimitCooldown(db, {
-      companyId: run.companyId, agentId: run.agentId, now, adapterType, credential })));
+      companyId: run.companyId, agentId: run.agentId, now, adapterType, credential, quotaScope })));
     if (cooling.get(key)) continue;
     await db.transaction(async tx => {
       await notifyScheduledRetryDispatch(tx, { companyId: run.companyId });
