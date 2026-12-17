@@ -33,7 +33,7 @@ export async function reconcileProviderLimitWaits(db: Db, now: Date, cutoff: Dat
       eq(source.errorCode, "provider_limit_wait")))
     .innerJoin(agents, and(eq(agents.companyId, heartbeatRuns.companyId), eq(agents.id, heartbeatRuns.agentId)))
     .where(and(eq(heartbeatRuns.status, "scheduled_retry"),
-      eq(heartbeatRuns.scheduledRetryReason, AI_CONNECTION_POOL_WAIT_RETRY_REASON),
+      inArray(heartbeatRuns.scheduledRetryReason, [PROVIDER_LIMIT_WAIT_RETRY_REASON, AI_CONNECTION_POOL_WAIT_RETRY_REASON]),
       gt(heartbeatRuns.scheduledRetryAt, now), cutoff ? gte(heartbeatRuns.createdAt, cutoff) : undefined));
   const cooling = new Map<string, boolean>();
   for (const { run, adapterType } of candidates) {

@@ -2671,7 +2671,7 @@ export function issueThreadInteractionService(
 
     // Batch workspace finalization checks across all guarded interactions in the
     // page so N workspace-backed confirmation cards execute 1 workspace_operations
-    // query (+ at most 1 heartbeat_runs query when a finalize is still marked running)
+    // query (+ at most 1 heartbeat_runs query when a finalize is missing or still running)
     // instead of N per-issue queries.
     const pairsByCompany = new Map<string, Map<string, { executionWorkspaceId: string; runId: string }>>();
     for (const interaction of guarded) {
@@ -2723,7 +2723,7 @@ export function issueThreadInteractionService(
         else opsByPair.set(key, [row]);
       }
 
-      const runningFinalizePairs: Array<{ executionWorkspaceId: string; runId: string }> = [];
+      const unsettledPairs: Array<{ executionWorkspaceId: string; runId: string }> = [];
       for (const pair of pairs) {
         const pairOps = opsByPair.get(`${pair.executionWorkspaceId}:${pair.runId}`);
         if (!pairOps || pairOps.length === 0) continue;
@@ -2731,21 +2731,20 @@ export function issueThreadInteractionService(
         for (const op of pairOps) {
           if (op.phase === "workspace_finalize") latestFinalize = op;
         }
-        if (!latestFinalize) {
-          pendingTriples.add(`${companyId}:${pair.executionWorkspaceId}:${pair.runId}`);
-        } else if (latestFinalize.status === "running") {
-          runningFinalizePairs.push(pair);
+        // Match runWorkspaceIsFinalized: a terminal run cannot add a missing finalize.
+        if (!latestFinalize || latestFinalize.status === "running") {
+          unsettledPairs.push(pair);
         }
       }
 
-      if (runningFinalizePairs.length > 0) {
-        const runningRunIds = [...new Set(runningFinalizePairs.map((pair) => pair.runId))];
+      if (unsettledPairs.length > 0) {
+        const runningRunIds = [...new Set(unsettledPairs.map((pair) => pair.runId))];
         const runRows = await db
           .select({ id: heartbeatRuns.id, status: heartbeatRuns.status })
           .from(heartbeatRuns)
           .where(inUuidArray(heartbeatRuns.id, runningRunIds));
         const runStatusById = new Map(runRows.map((row) => [row.id, row.status]));
-        for (const pair of runningFinalizePairs) {
+        for (const pair of unsettledPairs) {
           const runStatus = runStatusById.get(pair.runId);
           const isTerminalOrMissing = !runStatus || TERMINAL_HEARTBEAT_RUN_STATUSES.has(runStatus);
           if (!isTerminalOrMissing) {

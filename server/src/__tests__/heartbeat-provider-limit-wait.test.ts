@@ -106,7 +106,7 @@ describePostgres("heartbeat provider usage limit wait", () => {
     const successors = await db.select().from(heartbeatRuns)
       .where(eq(heartbeatRuns.agentId, f.agentId));
     const retry = successors.find(run => run.status === "scheduled_retry");
-    expect(retry).toMatchObject({ scheduledRetryReason: "ai_connection_pool_wait" });
+    expect(retry).toMatchObject({ scheduledRetryReason: "provider_limit_wait" });
     expect(retry!.scheduledRetryAt!.getTime()).toBeGreaterThanOrEqual(resetAt.getTime());
     expect(retry!.scheduledRetryAt!.getTime()).toBeLessThan(resetAt.getTime() + 5 * 60_000);
     const events = await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, finished.id));
