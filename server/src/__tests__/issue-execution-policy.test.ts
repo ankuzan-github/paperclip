@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   applyIssueExecutionPolicyTransition,
   assertExpectedExecutionStageMatch,
+  executionPolicyReplacementUnmet,
+  executionPolicyStagesCovered,
   normalizeIssueExecutionPolicy,
   parseIssueExecutionState,
   stripMonitorFromExecutionPolicy,
@@ -2705,5 +2707,37 @@ describe("delivery stage and approval comment pattern (LEA-1570 F1)", () => {
       completedStageIds: [],
       changesRequestedCount: 0,
     });
+  });
+});
+
+describe("executionPolicyStagesCovered (LEA-2959)", () => {
+  const stage = (id: string, approvalsNeeded: number) => ({
+    id,
+    type: "review",
+    approvalsNeeded,
+    participants: [{ id: `p-${id}`, type: "agent", agentId: qaAgentId, userId: null }],
+  });
+  // The API schema pins approvalsNeeded to 1, so a lowered count can only be
+  // expressed on a hand-built policy; the coverage rule must still refuse it.
+  const policy = (...stages: ReturnType<typeof stage>[]) =>
+    ({ mode: "normal", commentRequired: true, stages }) as unknown as IssueExecutionPolicy;
+
+  it("refuses a pair whose approvalsNeeded was lowered", () => {
+    expect(executionPolicyStagesCovered(policy(stage("old", 2)), policy(stage("new", 1)))).toBe(false);
+  });
+
+  it("accepts a pair with equal or raised approvalsNeeded", () => {
+    expect(executionPolicyStagesCovered(policy(stage("old", 1)), policy(stage("new", 1)))).toBe(true);
+    expect(executionPolicyStagesCovered(policy(stage("old", 1)), policy(stage("new", 2)))).toBe(true);
+  });
+
+  it("reports a lowered approvalsNeeded as stages_reduced", () => {
+    expect(executionPolicyReplacementUnmet({
+      requestedStatus: "in_review",
+      previousPolicy: policy(stage("old", 2)),
+      nextPolicy: policy(stage("new", 1)),
+      issue: { assigneeAgentId: coderAgentId, executionState: null },
+      actor: { agentId: coderAgentId },
+    })).toBe("stages_reduced");
   });
 });

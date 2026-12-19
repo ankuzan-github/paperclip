@@ -53,6 +53,12 @@ type TransitionInput = {
   commentBody?: string | null;
   reviewRequest?: IssueExecutionState["reviewRequest"] | null;
   monitorExplicitlyUpdated?: boolean;
+  /**
+   * Fork (Cards): the route admitted an agent's replacement of a staged policy
+   * (`executionPolicyReplacementUnmet` returned null). The review chain restarts
+   * at stage 0 of the new policy instead of only clearing the dangling state.
+   */
+  restartExecutionPolicy?: boolean;
 };
 
 type TransitionResult = {
@@ -752,6 +758,76 @@ export function assertExpectedExecutionStageMatch(input: {
   }
 }
 
+/** First unmet condition of an agent's staged-policy replacement, as reported in `details.unmet`. */
+export type ExecutionPolicyReplacementUnmet = "status" | "empty_policy" | "stages_reduced" | "review_pending" | "actor";
+
+function stageParticipantKey(stage: IssueExecutionStage) {
+  return stage.participants
+    .map((participant) => (participant.type === "agent" ? `agent:${participant.agentId}` : `user:${participant.userId}`))
+    .sort()
+    .join("|");
+}
+
+function stageCoveredBy(previous: IssueExecutionStage, next: IssueExecutionStage) {
+  return previous.type === next.type &&
+    (previous.approvalCommentPattern ?? null) === (next.approvalCommentPattern ?? null) &&
+    stageParticipantKey(previous) === stageParticipantKey(next) &&
+    Number(next.approvalsNeeded ?? 1) >= Number(previous.approvalsNeeded ?? 1);
+}
+
+/**
+ * True when every stage of `previous` has its own distinct stage in `next` with
+ * the same type, evidence pattern and participant set and no fewer approvals.
+ * Ids and order are ignored; `next` may add stages. The pairing must be
+ * one-to-one, otherwise two old review stages could both be "covered" by a
+ * single new one and the replacement would quietly drop a review — hence a
+ * maximum bipartite matching rather than a per-stage `some`.
+ */
+export function executionPolicyStagesCovered(previous: IssueExecutionPolicy, next: IssueExecutionPolicy): boolean {
+  const matchOfNext: Array<number | null> = next.stages.map(() => null);
+  const tryAssign = (previousIndex: number, visited: boolean[]): boolean => {
+    const previousStage = previous.stages[previousIndex]!;
+    for (let nextIndex = 0; nextIndex < next.stages.length; nextIndex += 1) {
+      if (visited[nextIndex] || !stageCoveredBy(previousStage, next.stages[nextIndex]!)) continue;
+      visited[nextIndex] = true;
+      const holder = matchOfNext[nextIndex];
+      if (holder === null || holder === undefined || tryAssign(holder, visited)) {
+        matchOfNext[nextIndex] = previousIndex;
+        return true;
+      }
+    }
+    return false;
+  };
+  return previous.stages.every((_stage, index) => tryAssign(index, next.stages.map(() => false)));
+}
+
+/**
+ * Fork (Cards, LEA-2959): an agent may replace a staged policy — new stage ids
+ * included — only as a full re-review: the replacement rides on `in_review`,
+ * keeps every prior stage, does not interrupt a pending review, and comes from
+ * the executor. Returns the first unmet condition, or null when the
+ * replacement is allowed (the transition then restarts at stage 0).
+ */
+export function executionPolicyReplacementUnmet(input: {
+  requestedStatus: unknown;
+  previousPolicy: IssueExecutionPolicy;
+  nextPolicy: IssueExecutionPolicy | null;
+  issue: AssigneeLike & { executionState?: unknown };
+  actor: ActorLike;
+}): ExecutionPolicyReplacementUnmet | null {
+  if (input.requestedStatus !== "in_review") return "status";
+  if (!input.nextPolicy || input.nextPolicy.stages.length === 0) return "empty_policy";
+  if (!executionPolicyStagesCovered(input.previousPolicy, input.nextPolicy)) return "stages_reduced";
+  const state = parseIssueExecutionState(input.issue.executionState);
+  if (state?.status === PENDING_STATUS) return "review_pending";
+  const actor = actorPrincipal(input.actor);
+  const isExecutor = principalsEqual(actor, input.issue.assigneeAgentId
+    ? { type: "agent", agentId: input.issue.assigneeAgentId, userId: null }
+    : null);
+  if (!isExecutor && !principalsEqual(actor, state?.returnAssignee ?? null)) return "actor";
+  return null;
+}
+
 function applyIssueExecutionStageTransition(input: TransitionInput): TransitionResult {
   const patch: Record<string, unknown> = {};
   const existingState = parseIssueExecutionState(input.issue.executionState);
@@ -776,6 +852,40 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
       }
     }
     return { patch };
+  }
+
+  if (input.restartExecutionPolicy && requestedStatus === "in_review") {
+    // An admitted replacement is a full re-review: nothing the old chain
+    // approved carries over (its stage ids are gone anyway), stage 0 of the new
+    // policy is entered exactly as on a first submission, and its participant
+    // is assigned so the route wakes them. Only completed stages are reset; the
+    // changes-requested round counter is kept so a policy swap cannot be used
+    // to dodge the escalation cap.
+    const firstStage = input.policy.stages[0];
+    if (!firstStage) {
+      throw unprocessable("A replaced execution policy must have at least one stage");
+    }
+    const returnAssignee = existingState?.returnAssignee ?? currentAssignee ?? actor;
+    const participant = selectStageParticipant(firstStage, {
+      preferred: explicitAssignee,
+      exclude: returnAssignee,
+    });
+    if (!participant) {
+      throw unprocessable(`No eligible ${firstStage.type} participant is configured for this issue`);
+    }
+    buildPendingStagePatch({
+      patch,
+      previous: existingState ? { ...existingState, completedStageIds: [] } : null,
+      policy: input.policy,
+      stage: firstStage,
+      participant,
+      returnAssignee,
+      reviewRequest: input.reviewRequest ?? null,
+    });
+    return {
+      patch,
+      workflowControlledAssignment: true,
+    };
   }
 
   if (

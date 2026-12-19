@@ -1726,6 +1726,269 @@ describe("issue execution policy routes", () => {
     );
   });
 
+  describe("agent replacement of a staged policy with restart (LEA-2959)", () => {
+    const executorId = "33333333-3333-4333-8333-333333333333";
+    const reviewerId = "44444444-4444-4444-8444-444444444444";
+    const approverId = "66666666-6666-4666-8666-666666666666";
+    const strangerId = "77777777-7777-4777-8777-777777777777";
+    const oldReviewStageId = "11111111-1111-4111-8111-111111111111";
+    const oldApprovalStageId = "22222222-2222-4222-8222-222222222222";
+    const reviewStage = (overrides: Record<string, unknown> = {}) => ({
+      type: "review",
+      participants: [{ type: "agent", agentId: reviewerId }],
+      approvalCommentPattern: "^reviewed: [0-9a-f]{40}$",
+      ...overrides,
+    });
+    const approvalStage = (overrides: Record<string, unknown> = {}) => ({
+      type: "approval",
+      participants: [{ type: "agent", agentId: approverId }],
+      ...overrides,
+    });
+    const changesRequestedState = (overrides: Record<string, unknown> = {}) => ({
+      status: "changes_requested",
+      currentStageId: oldReviewStageId,
+      currentStageAttemptId: null,
+      currentStageIndex: 0,
+      currentStageType: "review",
+      currentParticipant: { type: "agent", agentId: reviewerId, userId: null },
+      returnAssignee: { type: "agent", agentId: executorId, userId: null },
+      reviewRequest: null,
+      completedStageIds: [],
+      lastDecisionId: null,
+      lastDecisionOutcome: "changes_requested",
+      changesRequestedCount: 1,
+      ...overrides,
+    });
+    const replacementIssue = (overrides: Record<string, unknown> = {}) => {
+      const issue = {
+        id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        companyId: "company-1",
+        status: "in_progress",
+        assigneeAgentId: executorId,
+        assigneeUserId: null,
+        createdByUserId: "local-board",
+        identifier: "PAP-2959",
+        title: "Resubmit after a returned stage",
+        executionPolicy: normalizeIssueExecutionPolicy({
+          stages: [
+            { id: oldReviewStageId, ...reviewStage() },
+            { id: oldApprovalStageId, ...approvalStage() },
+          ],
+        })!,
+        executionState: changesRequestedState() as Record<string, unknown> | null,
+        monitorAttemptCount: 0,
+        monitorNextCheckAt: null,
+        monitorLastTriggeredAt: null,
+        monitorNotes: null,
+        monitorScheduledBy: null,
+        ...overrides,
+      };
+      mockIssueService.getById.mockResolvedValue(issue);
+      mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
+        ...issue,
+        ...patch,
+        updatedAt: new Date(),
+      }));
+      return issue;
+    };
+    const patchAs = async (actor: TestActor, body: Record<string, unknown>) =>
+      request(await createApp(actor)).patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa").send(body);
+    const expectLocked = (res: request.Response, unmet: string) => {
+      expect(res.status).toBe(403);
+      expect(res.body.code).toBe("execution_stage_removal_locked");
+      expect(res.body.details).toEqual({ unmet });
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    };
+    const updatePatch = () => mockIssueService.update.mock.calls[0]?.[1] as Record<string, any>;
+
+    it("restarts the review at stage 0 when the executor resubmits a same-shape policy with in_review", async () => {
+      replacementIssue();
+
+      const res = await patchAs(assigneeAgentActor, {
+        status: "in_review",
+        executionPolicy: { stages: [reviewStage(), approvalStage()] },
+      });
+
+      expect(res.status).toBe(200);
+      const patch = updatePatch();
+      expect(patch.status).toBe("in_review");
+      expect(patch.assigneeAgentId).toBe(reviewerId);
+      const newStageIds = patch.executionPolicy.stages.map((stage: { id: string }) => stage.id);
+      expect(newStageIds).not.toContain(oldReviewStageId);
+      expect(patch.executionState).toEqual(expect.objectContaining({
+        status: "pending",
+        currentStageIndex: 0,
+        currentStageId: newStageIds[0],
+        currentStageType: "review",
+        completedStageIds: [],
+        currentParticipant: expect.objectContaining({ type: "agent", agentId: reviewerId }),
+        returnAssignee: expect.objectContaining({ type: "agent", agentId: executorId }),
+      }));
+      expect(patch.executionState.currentStageAttemptId).toEqual(expect.any(String));
+      await vi.waitFor(() => {
+        expect(mockHeartbeatService.wakeup).toHaveBeenCalledWith(
+          reviewerId,
+          expect.objectContaining({ reason: "execution_review_requested" }),
+        );
+      });
+    });
+
+    it("restarts with an extended stage set when the return assignee resubmits", async () => {
+      replacementIssue({
+        assigneeAgentId: null,
+        executionState: changesRequestedState({ completedStageIds: [oldReviewStageId] }),
+      });
+
+      const res = await patchAs(assigneeAgentActor, {
+        status: "in_review",
+        executionPolicy: {
+          stages: [
+            approvalStage({ type: "review", participants: [{ type: "agent", agentId: strangerId }] }),
+            approvalStage(),
+            reviewStage(),
+          ],
+        },
+      });
+
+      expect(res.status).toBe(200);
+      const patch = updatePatch();
+      expect(patch.executionPolicy.stages).toHaveLength(3);
+      expect(patch.assigneeAgentId).toBe(strangerId);
+      expect(patch.executionState).toEqual(expect.objectContaining({
+        status: "pending",
+        currentStageIndex: 0,
+        currentStageId: patch.executionPolicy.stages[0].id,
+        completedStageIds: [],
+        currentParticipant: expect.objectContaining({ agentId: strangerId }),
+      }));
+    });
+
+    it("restarts when the issue has no execution state yet", async () => {
+      replacementIssue({ executionState: null });
+
+      const res = await patchAs(assigneeAgentActor, {
+        status: "in_review",
+        executionPolicy: { stages: [reviewStage(), approvalStage()] },
+      });
+
+      expect(res.status).toBe(200);
+      expect(updatePatch().executionState).toEqual(expect.objectContaining({
+        status: "pending",
+        currentStageIndex: 0,
+        completedStageIds: [],
+      }));
+    });
+
+    it("refuses a replacement without status", async () => {
+      replacementIssue();
+      expectLocked(await patchAs(assigneeAgentActor, {
+        executionPolicy: { stages: [reviewStage(), approvalStage()] },
+      }), "status");
+    });
+
+    it("refuses a replacement with a status other than in_review", async () => {
+      replacementIssue();
+      expectLocked(await patchAs(assigneeAgentActor, {
+        status: "done",
+        executionPolicy: { stages: [reviewStage(), approvalStage()] },
+      }), "status");
+    });
+
+    it("refuses removing the policy with null", async () => {
+      replacementIssue();
+      expectLocked(await patchAs(assigneeAgentActor, { status: "in_review", executionPolicy: null }), "empty_policy");
+    });
+
+    it("refuses an empty stage list", async () => {
+      replacementIssue();
+      expectLocked(await patchAs(assigneeAgentActor, {
+        status: "in_review",
+        executionPolicy: { stages: [] },
+      }), "empty_policy");
+    });
+
+    it("refuses a replacement that drops a stage", async () => {
+      replacementIssue();
+      expectLocked(await patchAs(assigneeAgentActor, {
+        status: "in_review",
+        executionPolicy: { stages: [reviewStage()] },
+      }), "stages_reduced");
+    });
+
+    it("refuses a stage of the same type with another approval pattern", async () => {
+      replacementIssue();
+      expectLocked(await patchAs(assigneeAgentActor, {
+        status: "in_review",
+        executionPolicy: { stages: [reviewStage({ approvalCommentPattern: "^ok$" }), approvalStage()] },
+      }), "stages_reduced");
+    });
+
+    it("refuses a stage whose participant was swapped", async () => {
+      replacementIssue();
+      expectLocked(await patchAs(assigneeAgentActor, {
+        status: "in_review",
+        executionPolicy: {
+          stages: [reviewStage({ participants: [{ type: "agent", agentId: strangerId }] }), approvalStage()],
+        },
+      }), "stages_reduced");
+    });
+
+    it("refuses one new stage standing in for two old stages of the same shape", async () => {
+      replacementIssue({
+        executionPolicy: normalizeIssueExecutionPolicy({
+          stages: [
+            { id: oldReviewStageId, ...reviewStage() },
+            { id: oldApprovalStageId, ...reviewStage() },
+          ],
+        })!,
+      });
+      expectLocked(await patchAs(assigneeAgentActor, {
+        status: "in_review",
+        executionPolicy: { stages: [reviewStage(), approvalStage()] },
+      }), "stages_reduced");
+    });
+
+    it("refuses a replacement while a review is pending", async () => {
+      replacementIssue({
+        status: "in_review",
+        executionState: changesRequestedState({
+          status: "pending",
+          currentStageAttemptId: "88888888-8888-4888-8888-888888888888",
+          lastDecisionOutcome: null,
+        }),
+      });
+      expectLocked(await patchAs(assigneeAgentActor, {
+        status: "in_review",
+        executionPolicy: { stages: [reviewStage(), approvalStage()] },
+      }), "review_pending");
+    });
+
+    it("refuses an agent that is neither the executor nor the return assignee", async () => {
+      replacementIssue({
+        assigneeAgentId: null,
+        executionState: changesRequestedState({
+          returnAssignee: { type: "agent", agentId: strangerId, userId: null },
+        }),
+      });
+      expectLocked(await patchAs(assigneeAgentActor, {
+        status: "in_review",
+        executionPolicy: { stages: [reviewStage(), approvalStage()] },
+      }), "actor");
+    });
+
+    it("keeps the board free to replace stages without the restart conditions", async () => {
+      replacementIssue();
+
+      const res = await patchAs(
+        { type: "board", source: "local_implicit", userId: "local-board", companyIds: ["company-1"], isInstanceAdmin: false },
+        { executionPolicy: { stages: [approvalStage()] } },
+      );
+
+      expect(res.status).toBe(200);
+      expect(updatePatch().executionState).toBeNull();
+    });
+  });
+
   describe("expectedExecutionStageId stage fencing on PATCH /issues/:id", () => {
     const stage1Id = "11111111-1111-4111-8111-111111111111";
     const stage2Id = "22222222-2222-4222-8222-222222222222";

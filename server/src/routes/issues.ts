@@ -475,6 +475,7 @@ import {
   applyIssueExecutionPolicyTransition,
   buildExecutionStageWakeContext,
   assertExpectedExecutionStageMatch,
+  executionPolicyReplacementUnmet,
   normalizeIssueExecutionPolicy,
   parseIssueExecutionState,
   redactIssueMonitorExternalRef,
@@ -16954,6 +16955,11 @@ export function issueRoutes(
         updateFields.executionPolicy !== undefined
           ? (updateFields.executionPolicy as NormalizedExecutionPolicy | null)
           : previousExecutionPolicy;
+      // Fork (Cards, LEA-2959): a non-board actor that drops a stage id is either
+      // replacing the policy for a full re-review (allowed only when every
+      // condition of `executionPolicyReplacementUnmet` holds; the transition
+      // then restarts at stage 0) or removing review, which stays board-only.
+      let restartExecutionPolicy = false;
       if (
         req.body.executionPolicy !== undefined &&
         req.actor.type !== "board" &&
@@ -16961,11 +16967,25 @@ export function issueRoutes(
           (stage) => !nextExecutionPolicy?.stages.some((nextStage) => nextStage.id === stage.id),
         )
       ) {
-        res.status(403).json({
-          error: "Only the board can remove execution policy stages. To change the monitor, send every current stage with its id.",
-          code: "execution_stage_removal_locked",
+        const unmet = executionPolicyReplacementUnmet({
+          requestedStatus: req.body.status,
+          previousPolicy: previousExecutionPolicy,
+          nextPolicy: nextExecutionPolicy,
+          issue: existing,
+          actor: { agentId: actor.agentId ?? null, userId: actor.actorType === "user" ? actor.actorId : null },
         });
-        return;
+        if (unmet) {
+          res.status(403).json({
+            error:
+              "Only the board can remove execution policy stages. To change the monitor, send every current stage with its id. " +
+              "An executor may replace the policy only together with status in_review, keeping every current stage " +
+              `(type, approval pattern, participants), while no review is pending. Unmet: ${unmet}.`,
+            code: "execution_stage_removal_locked",
+            details: { unmet },
+          });
+          return;
+        }
+        restartExecutionPolicy = true;
       }
       if (normalizedAssigneeAgentId !== undefined) {
         updateFields.assigneeAgentId = normalizedAssigneeAgentId;
@@ -17009,6 +17029,7 @@ export function issueRoutes(
         commentBody,
         reviewRequest: reviewRequest === undefined ? undefined : reviewRequest,
         monitorExplicitlyUpdated: monitorPresentInBody || monitorChanged,
+        restartExecutionPolicy,
       });
       await assertResubmittedReviewApproval(db, existing, transition.decision);
       const decisionId = transition.decision ? randomUUID() : null;
