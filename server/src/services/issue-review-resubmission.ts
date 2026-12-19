@@ -102,8 +102,16 @@ export async function prepareIssueReviewResubmission(
     state.completedStageIds.includes(stageId) ||
     state.returnAssignee?.type !== "agent" || state.returnAssignee.agentId !== actor.agentId ||
     stage?.id !== stageId || stage.type !== state.currentStageType || !["review", "delivery"].includes(stage.type) ||
-    participant?.type !== "agent" || !participant.agentId ||
-    !stage.participants.some((candidate) => candidate.type === "agent" && candidate.agentId === participant.agentId)) {
+    !participant) {
+    throw issueReviewResubmissionSnapshotChanged();
+  }
+  // The return belongs to the stage's current holder: a configured agent participant, or the human the
+  // stage escalated to after the round cap (held outside the configured participants). The latest
+  // decision must be recorded by exactly that principal, so nobody else's return can be resubmitted.
+  const agentHolder = participant.type === "agent" && !!participant.agentId &&
+    stage.participants.some((candidate) => candidate.type === "agent" && candidate.agentId === participant.agentId);
+  const userHolder = participant.type === "user" && !!participant.userId;
+  if (!agentHolder && !userHolder) {
     throw issueReviewResubmissionSnapshotChanged();
   }
 
@@ -117,11 +125,15 @@ export async function prepareIssueReviewResubmission(
     stageId: issueExecutionDecisions.stageId,
     stageType: issueExecutionDecisions.stageType,
     actorAgentId: issueExecutionDecisions.actorAgentId,
+    actorUserId: issueExecutionDecisions.actorUserId,
     createdAt: issueExecutionDecisions.createdAt,
   }).from(issueExecutionDecisions).where(decisionScope)
     .orderBy(desc(issueExecutionDecisions.createdAt), desc(issueExecutionDecisions.id)).limit(1).for("share");
+  const recordedByHolder = agentHolder
+    ? latest?.actorAgentId === participant.agentId
+    : latest?.actorAgentId === null && latest.actorUserId === participant.userId;
   if (latest?.id !== returnDecisionId || latest.outcome !== "changes_requested" || latest.stageId !== stageId ||
-    latest.stageType !== stage.type || latest.actorAgentId !== participant.agentId) {
+    latest.stageType !== stage.type || !recordedByHolder) {
     throw issueReviewResubmissionSnapshotChanged();
   }
   const returns = await tx.select({ id: issueExecutionDecisions.id }).from(issueExecutionDecisions)

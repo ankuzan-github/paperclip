@@ -93,7 +93,8 @@ describePostgres("resubmit a Cards review via HTTP", () => {
     answers: [{ questionId, optionIds: ["paperclip_text_answer"], otherText }],
   });
 
-  async function fixture(kind: "product" | "product-ui" | "historical" | "lea-2039" = "product") {
+  // escalatedTo: the round cap handed the stage to this human, who recorded the return (LEA-2970).
+  async function fixture(kind: "product" | "product-ui" | "historical" | "lea-2039" = "product", escalatedTo?: string) {
     const historical = kind === "historical";
     const identifier = historical ? "LEA-2049" : kind === "lea-2039" ? "LEA-2039" : `LEA-${++issueNumber}`;
     const issueId = historical ? "fcc11975-dfac-4d12-8b49-6f90182b3462" :
@@ -119,14 +120,14 @@ describePostgres("resubmit a Cards review via HTTP", () => {
       currentStageId: stageId,
       currentStageType: "review" as const,
       currentStageIndex: 0,
-      currentParticipant: principal(reviewer),
+      currentParticipant: escalatedTo ? { type: "user" as const, agentId: null, userId: escalatedTo } : principal(reviewer),
       returnAssignee: principal(implementer),
       completedStageIds: [],
       lastDecisionId: returnDecisionId,
       lastDecisionOutcome: "changes_requested" as const,
       reviewRequest: null,
       monitor: null,
-      changesRequestedCount: 1,
+      changesRequestedCount: escalatedTo ? 0 : 1,
     };
     await db.insert(issues).values({
       id: issueId, companyId, projectId, identifier, title: identifier, assigneeAgentId: implementer,
@@ -140,7 +141,8 @@ describePostgres("resubmit a Cards review via HTTP", () => {
       .where(eq(issues.id, issueId)).returning();
     await db.insert(issueExecutionDecisions).values([randomUUID(), randomUUID(), returnDecisionId].map((id, i) => ({
       id, issueId, companyId, stageId: i === 2 ? stageId : randomUUID(), stageType: "review",
-      outcome: "changes_requested", actorAgentId: reviewer, body: "Address the review feedback",
+      outcome: "changes_requested", body: "Address the review feedback",
+      ...(escalatedTo && i === 2 ? { actorAgentId: null, actorUserId: escalatedTo } : { actorAgentId: reviewer }),
       createdAt: new Date(Date.UTC(2026, 10, 27, 1 + i)),
     })));
     const marker = `pc-resubmit-review: ${identifier} return=${returnDecisionId} sha=${sha}`;
@@ -435,6 +437,33 @@ describePostgres("resubmit a Cards review via HTTP", () => {
       outcome: "changes_requested", actorAgentId: reviewer, body: "A newer return",
     });
     await f.rejectWithoutWrites(409, stale);
+  });
+
+  it("resubmits a return recorded by the escalated human holding the stage, and only theirs", async () => {
+    const f = await fixture("product", "local-board");
+    const stale = "issue_review_resubmission_snapshot_changed";
+    const latest = eq(issueExecutionDecisions.id, f.body.returnDecisionId);
+    await db.update(issueExecutionDecisions).set({ actorUserId: "someone-else" }).where(latest);
+    await f.rejectWithoutWrites(409, stale);
+    await db.update(issueExecutionDecisions).set({ actorUserId: null, actorAgentId: reviewer }).where(latest);
+    await f.rejectWithoutWrites(409, stale);
+    await db.update(issueExecutionDecisions).set({ actorUserId: "local-board", actorAgentId: null }).where(latest);
+
+    const { body: updated } = await f.call().expect(200);
+    expect(updated).toMatchObject({
+      status: "in_review", assigneeAgentId: reviewer, assigneeUserId: null,
+      executionState: {
+        status: "pending", currentStageIndex: 0, currentParticipant: principal(reviewer),
+        returnAssignee: principal(implementer), lastDecisionId: f.body.returnDecisionId, changesRequestedCount: 0,
+      },
+    });
+  });
+
+  it("rejects a human-recorded return while an agent participant holds the stage", async () => {
+    const f = await fixture();
+    await db.update(issueExecutionDecisions).set({ actorAgentId: null, actorUserId: userId })
+      .where(eq(issueExecutionDecisions.id, f.body.returnDecisionId));
+    await f.rejectWithoutWrites(409, "issue_review_resubmission_snapshot_changed");
   });
 
   it("checks the answered CEO question, exact SHA, same task and comment evidence", async () => {
