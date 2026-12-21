@@ -17,7 +17,7 @@ import { legacyControllerBootId } from "../legacy-controller-lease.js";
 import { buildHeartbeatRunStatusLiveEventPayload } from "../heartbeat-run-status-payload.js";
 import { publishLiveEvent } from "../live-events.js";
 import { DEFERRED_WAKE_CONTEXT_KEY } from "./queue.js";
-import { CANCELLABLE_HEARTBEAT_RUN_STATUSES } from "./recovery.js";
+import { CANCELLABLE_HEARTBEAT_RUN_STATUSES, DETACHED_PROCESS_ERROR_CODE } from "./recovery.js";
 import {
   type WakeupOptions,
 } from "./run-preparation.js";
@@ -276,7 +276,7 @@ export async function terminateHeartbeatRunProcess(input: {
 }
 
 type AdoptedProcessRun = Pick<typeof heartbeatRuns.$inferSelect, "runtimeMode" | "status" | "resultJson" |
-  "processPid" | "processGroupId" | "processStartedAt" | "processHostHash">;
+  "processPid" | "processGroupId" | "processStartedAt" | "processHostHash" | "errorCode">;
 
 /** A legacy run this server adopted across a hot restart: its child is alive
  * but was spawned by the previous server, so `runningProcesses` has no handle. */
@@ -284,6 +284,19 @@ export function isAdoptedHotRestartProcess(run: AdoptedProcessRun) {
   return run.runtimeMode === "legacy" && run.status === "running" &&
     parseObject(parseObject(run.resultJson).hotRestart).adopted === true &&
     Boolean(run.processPid || run.processGroupId);
+}
+
+/**
+ * Fork (Cards): a legacy run whose recorded child this server holds no handle
+ * for, so only its recorded identity can stop it. Besides a hot-restart
+ * adoption this is a child that outlived a cold restart: recovery found its
+ * controller lease lapsed and the child alive, and marked the run
+ * `process_detached`. Its Stop used to signal nothing and stay `requested`,
+ * which parks a handed-off task for manual reconciliation (LEA-3049).
+ */
+export function isUnownedLocalLegacyProcess(run: AdoptedProcessRun) {
+  return isAdoptedHotRestartProcess(run) || (run.runtimeMode === "legacy" && run.status === "running" &&
+    run.errorCode === DETACHED_PROCESS_ERROR_CODE && Boolean(run.processPid || run.processGroupId));
 }
 
 /**
@@ -2008,7 +2021,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         ? captureAdapterStopOwnership(run.id)
         : undefined;
     const control = stopOwnership?.control;
-    const adoptedProcess = !running && !control && isAdoptedHotRestartProcess(run);
+    const adoptedProcess = !running && !control && isUnownedLocalLegacyProcess(run);
     let adoptedStopReceipt: Awaited<ReturnType<typeof stopAdoptedHotRestartProcess>> = null;
     // From the signal until the cancelled row commits, the orphan reaper must
     // not see the adopted child gone and fail the run as process_lost (that

@@ -43,7 +43,11 @@ const support = await getEmbeddedPostgresTestSupport();
   });
   afterAll(async () => { await database?.cleanup(); });
 
-  async function seed(options: { recordedStart: (observed: Date) => Date; processHostHash?: string }) {
+  // "adopted": the child was adopted across a hot restart. "detached" (LEA-3049):
+  // the child outlived a cold restart; recovery found the lease lapsed and the
+  // child alive and marked the run process_detached, with no adoption record.
+  async function seed(options: { recordedStart: (observed: Date) => Date; processHostHash?: string;
+    kind?: "adopted" | "detached" }) {
     const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
     children.add(child);
     const pid = child.pid!;
@@ -68,10 +72,13 @@ const support = await getEmbeddedPostgresTestSupport();
       status: "running", startedAt, contextSnapshot: { issueId, taskId: issueId },
       processPid: pid, processGroupId: pid, processStartedAt: options.recordedStart(observed),
       processHostHash: options.processHostHash ?? currentProcessSpaceHash(),
-      resultJson: { hotRestart: { adopted: true, adoptedAt: new Date().toISOString(), processPid: pid, processGroupId: pid } },
+      ...(options.kind === "detached"
+        ? { resultJson: {}, errorCode: "process_detached",
+          error: `Lost in-memory process handle, but child pid ${pid} is still alive` }
+        : { resultJson: { hotRestart: { adopted: true, adoptedAt: new Date().toISOString(), processPid: pid, processGroupId: pid } } }),
     });
     await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, issueId));
-    return { companyId, implementerId, reviewerId, issueId, runId, pid };
+    return { companyId, implementerId, reviewerId, issueId, runId, pid, child };
   }
 
   async function stopForReassignment(heartbeat: ReturnType<typeof heartbeatService>, runId: string) {
@@ -82,8 +89,8 @@ const support = await getEmbeddedPostgresTestSupport();
     });
   }
 
-  it("stops the adopted child, acknowledges the Stop and lets the next participant's wake queue", async () => {
-    const f = await seed({ recordedStart: observed => observed });
+  it.each(["adopted", "detached"] as const)("stops the %s child, acknowledges the Stop and lets the next participant's wake queue", async kind => {
+    const f = await seed({ recordedStart: observed => observed, kind });
     const heartbeat = heartbeatService(db);
 
     const cancelled = await stopForReassignment(heartbeat, f.runId);
@@ -111,6 +118,24 @@ const support = await getEmbeddedPostgresTestSupport();
     ))).toHaveLength(0);
   });
 
+  it("acknowledges the Stop of a detached run whose child already exited", async () => {
+    // The child of a cold-restarted server ends on its own before the hand-off
+    // reaches it: nothing is left to signal, and its exit is the proof.
+    const f = await seed({ recordedStart: observed => observed, kind: "detached" });
+    const exited = new Promise(resolve => f.child.once("exit", resolve));
+    process.kill(-f.pid, "SIGKILL");
+    await exited;
+
+    const cancelled = await stopForReassignment(heartbeatService(db), f.runId);
+
+    expect(cancelled).toMatchObject({ status: "cancelled", errorCode: "issue_reassigned" });
+    expect(cancelled!.resultJson).toMatchObject({
+      executionCancellation: { state: "acknowledged", proof: "local_process_exit" },
+    });
+    expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.companyId, f.companyId))).toHaveLength(0);
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
+  });
+
   it("never signals a process that only reuses the recorded PID", async () => {
     // The live process started an hour after the recorded child: the recorded
     // child is gone and this PID (and its group) belongs to someone else.
@@ -125,9 +150,9 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.companyId, f.companyId))).toHaveLength(0);
   });
 
-  it("leaves the Stop unacknowledged and the process alone when its identity cannot be proven", async () => {
+  it.each(["adopted", "detached"] as const)("leaves the Stop of a %s run unacknowledged and the process alone when its identity cannot be proven", async kind => {
     // Recorded in another PID space: a live PID here says nothing about it.
-    const f = await seed({ recordedStart: observed => observed, processHostHash: "0".repeat(32) });
+    const f = await seed({ recordedStart: observed => observed, processHostHash: "0".repeat(32), kind });
 
     const cancelled = await stopForReassignment(heartbeatService(db), f.runId);
 
