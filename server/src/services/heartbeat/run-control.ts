@@ -13,7 +13,7 @@ import { pendingFailedNativeRetryCancellationCondition } from "../native-runtime
 import { readTaskRetryIntent, reconcileTaskChatRetryReceipts } from "../task-retry.js";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, readNativeLocalProcessStop, recordedLocalExecutionStopped } from "../native-local-process-stop.js";
 import { isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
-import { legacyControllerBootId } from "../legacy-controller-lease.js";
+import { legacyControllerBootId, legacyControllerProvenGone } from "../legacy-controller-lease.js";
 import { buildHeartbeatRunStatusLiveEventPayload } from "../heartbeat-run-status-payload.js";
 import { publishLiveEvent } from "../live-events.js";
 import { DEFERRED_WAKE_CONTEXT_KEY } from "./queue.js";
@@ -276,7 +276,8 @@ export async function terminateHeartbeatRunProcess(input: {
 }
 
 type AdoptedProcessRun = Pick<typeof heartbeatRuns.$inferSelect, "runtimeMode" | "status" | "resultJson" |
-  "processPid" | "processGroupId" | "processStartedAt" | "processHostHash" | "errorCode">;
+  "processPid" | "processGroupId" | "processStartedAt" | "processHostHash" | "errorCode" |
+  "controllerBootId" | "controllerProcess">;
 
 /** A legacy run this server adopted across a hot restart: its child is alive
  * but was spawned by the previous server, so `runningProcesses` has no handle. */
@@ -289,14 +290,24 @@ export function isAdoptedHotRestartProcess(run: AdoptedProcessRun) {
 /**
  * Fork (Cards): a legacy run whose recorded child this server holds no handle
  * for, so only its recorded identity can stop it. Besides a hot-restart
- * adoption this is a child that outlived a cold restart: recovery found its
- * controller lease lapsed and the child alive, and marked the run
- * `process_detached`. Its Stop used to signal nothing and stay `requested`,
- * which parks a handed-off task for manual reconciliation (LEA-3049).
+ * adoption this is a child that outlived a cold restart (LEA-3049): its
+ * controller is a previous server boot that the shared prover proves gone, so
+ * no process anywhere holds the child's handle. Its Stop used to signal
+ * nothing and stay `requested`, which parks a handed-off task for manual
+ * reconciliation.
+ *
+ * The owner is judged from the controller stamp, not from `process_detached`:
+ * any comment or PATCH by the run clears that warning (`reportRunActivity`)
+ * until the next recovery pass, and a hand-off right after such a write must
+ * still stop the child (LEA-3052). The caller has already found no handle
+ * here; signalling stays gated on the child's own proven identity.
  */
-export function isUnownedLocalLegacyProcess(run: AdoptedProcessRun) {
-  return isAdoptedHotRestartProcess(run) || (run.runtimeMode === "legacy" && run.status === "running" &&
-    run.errorCode === DETACHED_PROCESS_ERROR_CODE && Boolean(run.processPid || run.processGroupId));
+export async function isUnownedLocalLegacyProcess(run: AdoptedProcessRun) {
+  if (isAdoptedHotRestartProcess(run)) return true;
+  if (run.runtimeMode !== "legacy" || run.status !== "running" || !(run.processPid || run.processGroupId)) return false;
+  if (run.errorCode === DETACHED_PROCESS_ERROR_CODE) return true;
+  return Boolean(run.controllerBootId) && run.controllerBootId !== legacyControllerBootId &&
+    await legacyControllerProvenGone(run);
 }
 
 /**
@@ -2021,7 +2032,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         ? captureAdapterStopOwnership(run.id)
         : undefined;
     const control = stopOwnership?.control;
-    const adoptedProcess = !running && !control && isUnownedLocalLegacyProcess(run);
+    const adoptedProcess = !running && !control && await isUnownedLocalLegacyProcess(run);
     let adoptedStopReceipt: Awaited<ReturnType<typeof stopAdoptedHotRestartProcess>> = null;
     // From the signal until the cancelled row commits, the orphan reaper must
     // not see the adopted child gone and fail the run as process_lost (that

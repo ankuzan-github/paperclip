@@ -48,6 +48,9 @@ const support = await getEmbeddedPostgresTestSupport();
   // child alive and marked the run process_detached, with no adoption record.
   async function seed(options: { recordedStart: (observed: Date) => Date; processHostHash?: string;
     kind?: "adopted" | "detached" }) {
+    // A detached run's controller is the previous server, which the cold
+    // restart killed: its recorded process is gone and its lease lapsed.
+    const previousServer = options.kind === "detached" ? await deadProcessStamp() : null;
     const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
     children.add(child);
     const pid = child.pid!;
@@ -74,11 +77,23 @@ const support = await getEmbeddedPostgresTestSupport();
       processHostHash: options.processHostHash ?? currentProcessSpaceHash(),
       ...(options.kind === "detached"
         ? { resultJson: {}, errorCode: "process_detached",
-          error: `Lost in-memory process handle, but child pid ${pid} is still alive` }
+          error: `Lost in-memory process handle, but child pid ${pid} is still alive`,
+          controllerBootId: previousServer!.bootId, controllerProcess: previousServer,
+          controllerLeaseExpiresAt: new Date(Date.now() - 30_000) }
         : { resultJson: { hotRestart: { adopted: true, adoptedAt: new Date().toISOString(), processPid: pid, processGroupId: pid } } }),
     });
     await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, issueId));
     return { companyId, implementerId, reviewerId, issueId, runId, pid, child };
+  }
+
+  async function deadProcessStamp() {
+    const server = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    const startedAt = await readProcessStartedAt(server.pid!);
+    expect(startedAt).toBeTruthy();
+    const exited = new Promise(resolve => server.once("exit", resolve));
+    server.kill("SIGKILL");
+    await exited;
+    return { bootId: randomUUID(), pid: server.pid!, hostHash: currentProcessSpaceHash(), processStartedAt: startedAt };
   }
 
   async function stopForReassignment(heartbeat: ReturnType<typeof heartbeatService>, runId: string) {
@@ -116,6 +131,25 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await db.select().from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.reason, "execution_reconciliation_required"),
     ))).toHaveLength(0);
+  });
+
+  it("stops a detached child after the run's own activity cleared its detached warning", async () => {
+    // LEA-3052: a comment or PATCH by the run clears process_detached until the
+    // next recovery pass (~30 s). The hand-off that follows still has no handle
+    // for the child and must stop it by its recorded identity.
+    const f = await seed({ recordedStart: observed => observed, kind: "detached" });
+    const heartbeat = heartbeatService(db);
+    expect(await heartbeat.reportRunActivity(f.runId)).toMatchObject({ errorCode: null });
+
+    const cancelled = await stopForReassignment(heartbeat, f.runId);
+
+    expect(await waitUntil(() => !alive(f.pid))).toBe(true);
+    expect(cancelled).toMatchObject({ status: "cancelled", errorCode: "issue_reassigned" });
+    expect(cancelled!.resultJson).toMatchObject({
+      executionCancellation: { state: "acknowledged", proof: "local_process_exit" },
+    });
+    expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.companyId, f.companyId))).toHaveLength(0);
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
   });
 
   it("acknowledges the Stop of a detached run whose child already exited", async () => {
